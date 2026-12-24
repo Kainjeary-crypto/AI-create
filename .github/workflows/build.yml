@@ -1,7 +1,15 @@
 name: Build EXE
 
 on:
+  push:
+    paths:
+      - '*.py'
+      - 'requirements.txt'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -13,17 +21,33 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install PyInstaller and packages
+      - name: Install packages
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install pyinstaller
+          if (Test-Path requirements.txt) {
+            pip install -r requirements.txt
+          } else {
+            pip install pyautogui pygetwindow pyperclip pillow opencv-python keyboard pynput pywin32
+          }
 
-      - name: Build EXE
+      - name: Build every .py file
+        shell: pwsh
         run: |
-          pyinstaller --noconfirm --onefile --clean phone_auto.py
+          $files = Get-ChildItem -Filter *.py
+          if (-not $files) { throw "No .py file in the repository root" }
+          foreach ($f in $files) {
+            pyinstaller --onefile --clean --noconfirm --name $f.BaseName $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Build failed: $($f.Name)" }
+          }
+          Compress-Archive -Path dist\*.exe -DestinationPath exe.zip -Force
 
-      - name: Upload EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: phone-auto-exe
-          path: dist/phone_auto.exe
+      - name: Publish download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest exe.zip --title "Latest EXE" --notes "Auto build" --latest --target $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Release failed" }
