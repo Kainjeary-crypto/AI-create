@@ -1,0 +1,363 @@
+import json, os, shutil, subprocess, sys, threading
+import tkinter as tk
+from tkinter import messagebox
+
+# exe로 실행하면 __file__은 임시 폴더를 가리키므로 exe 위치를 기준으로 한다.
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+CFG = os.path.join(HERE, "settings.json")
+NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NAMES = {"tap": "클릭", "id": "아이디 입력", "pw": "비밀번호 입력", "swipe": "스와이프", "sleep": "긴 대기"}
+
+
+def old_steps(cfg):
+    """이전 버전에서 저장한 좌표를 순서 목록으로 옮긴다."""
+    p = cfg.get("points", {})
+    many = lambda k: cfg.get(k) or ([p[k]] if k in p else [])
+    steps = [[k, *p[k]] for k in ("id", "pw") if k in p]
+    if "login" in p:
+        steps += [["tap", *p["login"]], ["sleep"]]
+    steps += [["tap", *q] for q in many("before")]
+    if "swipe" in p and "end" in p:
+        steps.append(["swipe", *p["swipe"], *p["end"]])
+    steps += [["tap", *q] for q in many("after") + cfg.get("logout", [])]
+    return steps
+
+
+def tool(name):
+    local = os.path.join(HERE, name + ".exe")
+    return local if os.path.exists(local) else (shutil.which(name) or name)
+
+
+def adb(*args):
+    try:
+        r = subprocess.run([tool("adb"), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=30, creationflags=NOWIN)
+    except FileNotFoundError:
+        raise RuntimeError(f"adb.exe를 찾을 수 없습니다. 이 폴더에 넣어주세요:\n{HERE}")
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode(errors="replace").strip() or "ADB 명령 실패")
+    return r.stdout
+
+
+def quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def chunks(text):
+    """'input text'는 %s를 공백으로 바꾸므로 % 뒤에서 끊어서 보낸다."""
+    parts = text.split("%")
+    out = [p + "%" for p in parts[:-1]] + [parts[-1]]
+    return [p.replace(" ", "%s") for p in out if p]
+
+
+def split_line(line, common_pw):
+    """'아이디,비번' / '아이디<탭>비번' / '아이디 비번' / '아이디'(공통 비번)"""
+    line = line.strip()
+    for sep in ("\t", ",", None):
+        parts = line.split(sep, 1)
+        if len(parts) == 2:
+            return parts[0].strip(), parts[1].strip()
+    return line, common_pw
+
+
+class App:
+    def __init__(self, root):
+        self.root, self.stop = root, threading.Event()
+        self.worker = None
+        root.title("휴대폰 자동화")
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"520x{sh - 100}+{sw - 530}+0")
+
+        cfg = {}
+        if os.path.exists(CFG):
+            with open(CFG, encoding="utf-8") as f:
+                cfg = json.load(f)
+        self.steps = cfg["steps"] if "steps" in cfg else old_steps(cfg)
+
+        top = tk.Frame(root)
+        top.pack(fill="x", padx=8, pady=4)
+        self.vars = {}
+        fields = [("pkg", "앱 패키지명", ""), ("common", "공통 비밀번호", ""),
+                  ("count", "스와이프 횟수", "20"), ("gap", "스와이프 간격(초)", "1.0"),
+                  ("wait", "클릭 후 대기(초)", "1.5"), ("load", "긴 대기(초)", "5"),
+                  ("line", "다음에 쓸 줄", "1")]
+        for i, (key, label, default) in enumerate(fields):
+            tk.Label(top, text=label).grid(row=i, column=0, sticky="w")
+            self.vars[key] = tk.StringVar(value=cfg.get(key, default))
+            tk.Entry(top, textvariable=self.vars[key], width=30,
+                     show="*" if key == "common" else "").grid(row=i, column=1, sticky="w")
+        tk.Button(top, text="현재 앱 가져오기", command=self.safe(self.current_app)).grid(row=0, column=2)
+        self.relaunch = tk.BooleanVar(value=cfg.get("relaunch", False))
+        tk.Checkbutton(top, text="매 사이클마다 앱 실행", variable=self.relaunch).grid(row=len(fields), column=1, sticky="w")
+
+        add = tk.Frame(root)
+        add.pack(fill="x", padx=8, pady=2)
+        for kind, label in (("tap", "클릭 추가"), ("id", "아이디 칸"), ("pw", "비번 칸"),
+                            ("swipe", "스와이프"), ("sleep", "긴 대기")):
+            tk.Button(add, text=label, command=self.safe(lambda k=kind: self.add(k))).pack(side="left", expand=True, fill="x")
+
+        self.box = tk.Listbox(root, height=10)
+        self.box.pack(fill="x", padx=8)
+        edit = tk.Frame(root)
+        edit.pack(fill="x", padx=8, pady=2)
+        tk.Button(edit, text="선택 삭제", command=self.safe(self.delete)).pack(side="left")
+        tk.Button(edit, text="전부 지우기", command=self.safe(self.clear)).pack(side="left", padx=4)
+        self.refresh()
+
+        bar = tk.Frame(root)
+        bar.pack(fill="x", padx=8, pady=4)
+        tk.Button(bar, text="화면 띄우기", command=self.safe(self.mirror)).pack(side="left")
+        self.start_btn = tk.Button(bar, text="시작", width=10, command=self.safe(self.start))
+        self.start_btn.pack(side="left", padx=4)
+        tk.Button(bar, text="정지", width=10, command=self.stop.set).pack(side="left")
+        self.status = tk.Label(root, text="대기 중", anchor="w")
+        self.status.pack(fill="x", padx=8)
+
+        tk.Label(root, text="메모장: 한 줄에 '아이디,비밀번호' (아이디만 쓰면 공통 비밀번호)").pack()
+        self.memo = tk.Text(root, wrap="none", font=("Consolas", 11), undo=True)
+        self.memo.pack(fill="both", expand=True, padx=8, pady=4)
+        self.memo.insert("1.0", cfg.get("memo", ""))
+        self.memo.tag_config("cur", background="#3874d8", foreground="white")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def safe(self, fn):
+        def run():
+            try:
+                fn()
+            except Exception as e:
+                messagebox.showerror("오류", str(e))
+        return run
+
+    def save(self):
+        data = {k: v.get() for k, v in self.vars.items()}
+        data.update(steps=self.steps, relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"))
+        with open(CFG, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+    def close(self):
+        self.stop.set()
+        self.save()
+        self.root.destroy()
+
+    def refresh(self):
+        self.box.delete(0, "end")
+        for i, step in enumerate(self.steps, 1):
+            self.box.insert("end", f"{i}. {NAMES[step[0]]} {tuple(step[1:]) if step[1:] else ''}")
+        self.box.see("end")
+
+    def changed(self):
+        self.refresh()
+        self.save()
+
+    def delete(self):
+        for i in reversed(self.box.curselection() or (len(self.steps) - 1,)):
+            if 0 <= i < len(self.steps):
+                del self.steps[i]
+        self.changed()
+
+    def clear(self):
+        if messagebox.askyesno("확인", "순서를 전부 지울까요?"):
+            self.steps = []
+            self.changed()
+
+    def add(self, kind):
+        if kind == "sleep":
+            self.steps.append(["sleep"])
+            self.changed()
+        elif kind == "swipe":
+            def start(a):
+                self.pick("스와이프 끝점(위쪽)을 클릭하세요",
+                          lambda b: (self.steps.append(["swipe", *a, *b]), self.changed()))
+            self.pick("스와이프 시작점(아래쪽)을 클릭하세요", start)
+        else:
+            self.pick("누를 지점을 클릭하세요",
+                      lambda p: (self.steps.append([kind, *p]), self.changed()))
+
+    def screenshot(self):
+        img = tk.PhotoImage(data=adb("exec-out", "screencap", "-p"))
+        return img
+
+    def pick(self, title, then):
+        img = self.screenshot()
+        k = max(1, -(-img.height() // (self.root.winfo_screenheight() - 120)))
+        small = img.subsample(k)
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry("+0+0")
+        label = tk.Label(win, image=small, bd=0, cursor="crosshair")
+        label.image = small
+        label.pack()
+
+        def clicked(e):
+            win.destroy()
+            then([e.x * k, e.y * k])
+        label.bind("<Button-1>", clicked)
+
+    def current_app(self):
+        out = adb("shell", "dumpsys", "window").decode(errors="replace")
+        for line in out.splitlines():
+            if "mCurrentFocus" in line and "/" in line:
+                self.vars["pkg"].set(line.split("/")[0].split()[-1])
+                return
+        raise RuntimeError("휴대폰에서 대상 앱을 연 상태로 다시 눌러주세요.")
+
+    def mirror(self):
+        try:
+            subprocess.Popen([tool("scrcpy"), "--window-x=0", "--window-y=40"], creationflags=NOWIN)
+        except FileNotFoundError:
+            raise RuntimeError(f"scrcpy.exe를 찾을 수 없습니다. 이 폴더에 넣어주세요:\n{HERE}")
+
+    def choose_line(self):
+        """시작할 줄을 고르는 창. 취소하면 None. 비밀번호는 보여주지 않는다."""
+        lines = self.memo.get("1.0", "end-1c").split("\n")
+        rows = [(n, split_line(t, "")[0]) for n, t in enumerate(lines, 1) if t.strip()]
+        if not rows:
+            raise ValueError("처리할 줄이 없습니다.")
+        try:
+            last = int(self.vars["line"].get())
+        except ValueError:
+            last = 1
+        now = next((i for i, (n, _) in enumerate(rows) if n >= last), 0)
+        win = tk.Toplevel(self.root)
+        win.title("시작할 줄 선택")
+        win.geometry(f"+{self.root.winfo_x() + 60}+{self.root.winfo_y() + 120}")
+        tk.Label(win, text="어느 줄부터 시작할까요?").pack(padx=8, pady=4)
+        box = tk.Listbox(win, width=36, height=15, activestyle="none")
+        bar = tk.Scrollbar(win, command=box.yview)
+        box.config(yscrollcommand=bar.set)
+        buttons = tk.Frame(win)
+        buttons.pack(side="bottom", pady=6)
+        bar.pack(side="right", fill="y")
+        box.pack(side="left", fill="both", expand=True, padx=8)
+        for n, user in rows:
+            box.insert("end", f"{n}번째 줄  {user}")
+        box.selection_set(now)
+        box.see(now)
+        result = []
+
+        def ok(event=None):
+            picked = box.curselection()
+            if picked:
+                result.append(rows[picked[0]][0])
+                win.destroy()
+
+        tk.Button(buttons, text="여기부터 시작", command=ok).pack(side="left", padx=4)
+        tk.Button(buttons, text="취소", command=win.destroy).pack(side="left", padx=4)
+        box.bind("<Double-Button-1>", ok)
+        win.transient(self.root)
+        win.grab_set()
+        self.root.wait_window(win)
+        return result[0] if result else None
+
+    def start(self):
+        if self.worker and self.worker.is_alive():
+            return
+        chosen = self.choose_line()
+        if chosen is None:
+            return
+        self.vars["line"].set(str(chosen))
+        v = {key: var.get() for key, var in self.vars.items()}
+        count, first = int(v["count"]), int(v["line"])
+        gap, wait, load = float(v["gap"]), float(v["wait"]), float(v["load"])
+        if count < 0 or first < 1 or min(gap, wait, load) < 0:
+            raise ValueError("숫자 설정을 확인하세요.")
+        if not self.steps:
+            raise ValueError("클릭 순서를 먼저 추가하세요.")
+        lines = self.memo.get("1.0", "end-1c").split("\n")
+        jobs = []
+        for n, line in enumerate(lines[first - 1:], first):
+            if not line.strip():
+                continue
+            user, pw = split_line(line, v["common"])
+            if not user or not pw:
+                raise ValueError(f"{n}번째 줄의 아이디/비밀번호를 확인하세요.")
+            if not all(t.isascii() and t.isprintable() for t in (user, pw)):
+                raise ValueError(f"{n}번째 줄에 영문 외 문자가 있습니다.")
+            jobs.append((n, user, pw))
+        if not jobs:
+            raise ValueError("처리할 줄이 없습니다.")
+        adb("get-state")  # 연결 확인
+        self.save()
+        self.stop.clear()
+        self.memo.config(state="disabled")
+        self.start_btn.config(state="disabled")
+        args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
+                list(self.steps))
+        self.worker = threading.Thread(target=self.run, args=args, daemon=True)
+        self.worker.start()
+
+    def ui(self, fn):
+        self.root.after(0, fn)
+
+    def mark(self, n, message):
+        self.memo.tag_remove("cur", "1.0", "end")
+        self.memo.tag_add("cur", f"{n}.0", f"{n}.0 lineend+1c")
+        self.memo.see(f"{n}.0")
+        self.status.config(text=message)
+
+    def pause(self, sec):
+        if self.stop.wait(sec):
+            raise InterruptedError
+
+    def tap(self, p, wait):
+        self.pause(0)
+        adb("shell", "input", "tap", str(p[0]), str(p[1]))
+        self.pause(wait)
+
+    def launch(self, pkg, wait):
+        if pkg:
+            adb("shell", "monkey", "-p", quote(pkg), "-c", "android.intent.category.LAUNCHER", "1")
+            self.pause(wait + 2)
+
+    def type_into(self, p, text, wait):
+        self.tap(p, wait)
+        adb("shell", "input", "keyevent", "123")  # 커서를 끝으로
+        adb("shell", "input", "keyevent", *["67"] * 60)  # 남아 있는 글자 지우기
+        for part in chunks(text):
+            self.pause(0)
+            adb("shell", "input", "text", quote(part))
+        self.pause(wait)
+
+    def done(self, n):
+        self.vars["line"].set(str(n + 1))
+        self.save()
+
+    def run(self, jobs, count, gap, wait, load, pkg, relaunch, steps):
+        result = "모든 줄 완료"
+        try:
+            if not relaunch:
+                self.launch(pkg, wait)
+            for n, user, pw in jobs:
+                self.ui(lambda n=n: self.mark(n, f"{n}번째 줄 진행 중"))
+                if relaunch:
+                    self.launch(pkg, wait)
+                for kind, *at in steps:
+                    if kind == "tap":
+                        self.tap(at, wait)
+                    elif kind in ("id", "pw"):
+                        self.type_into(at, user if kind == "id" else pw, wait)
+                    elif kind == "sleep":
+                        self.pause(load)
+                    else:
+                        for _ in range(count):
+                            self.pause(0)
+                            adb("shell", "input", "swipe", *map(str, at), "300")
+                            self.pause(gap)
+                self.ui(lambda n=n: self.done(n))  # 순서가 모두 끝나야 다음 줄
+        except InterruptedError:
+            result = "정지됨"
+        except Exception as e:
+            result = f"오류: {e}"
+        self.ui(lambda: self.finish(result))
+
+    def finish(self, message):
+        self.memo.config(state="normal")
+        self.start_btn.config(state="normal")
+        self.status.config(text=message)
+        self.save()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
