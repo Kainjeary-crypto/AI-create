@@ -65,6 +65,13 @@ def quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+def chunks(text):
+    """'input text'는 %s를 공백으로 바꾸므로 % 뒤에서 끊어서 보낸다."""
+    parts = text.split("%")
+    out = [p + "%" for p in parts[:-1]] + [parts[-1]]
+    return [p.replace(" ", "%s") for p in out if p]
+
+
 def split_line(line, common_pw):
     """'아이디,비번' / '아이디<탭>비번' / '아이디 비번' / '아이디'(공통 비번)"""
     line = line.strip()
@@ -95,7 +102,8 @@ class App:
         fields = [("pkg", "앱 패키지명", ""), ("common", "공통 비밀번호", ""),
                   ("count", "반복 횟수", "20"), ("gap", "스와이프 후 대기(초)", "1.0"),
                   ("wait", "클릭 후 대기(초)", "1.5"), ("load", "긴 대기(초)", "5"),
-                  ("line", "다음에 쓸 줄", "1")]
+                  ("line", "다음에 쓸 줄", "1"), ("typing", "입력 간격(초)", "0.05"),
+                  ("size", "한 번에 입력할 글자 수", "1")]
         for i, (key, label, default) in enumerate(fields):
             tk.Label(top, text=label).grid(row=i, column=0, sticky="w")
             self.vars[key] = tk.StringVar(value=cfg.get(key, default))
@@ -104,6 +112,10 @@ class App:
         tk.Button(top, text="현재 앱 가져오기", command=self.safe(self.current_app)).grid(row=0, column=2)
         self.relaunch = tk.BooleanVar(value=cfg.get("relaunch", False))
         tk.Checkbutton(top, text="매 사이클마다 앱 실행", variable=self.relaunch).grid(row=len(fields), column=1, sticky="w")
+
+        self.from_picked = tk.BooleanVar(value=cfg.get("from_picked", False))
+        tk.Checkbutton(top, text="선택한 단계부터 시작 (첫 줄만)",
+                       variable=self.from_picked).grid(row=len(fields) + 1, column=1, sticky="w")
 
         add = tk.Frame(root)
         add.pack(fill="x", padx=8, pady=2)
@@ -155,7 +167,7 @@ class App:
 
     def save(self):
         data = {k: v.get() for k, v in self.vars.items()}
-        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"))
+        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), from_picked=self.from_picked.get(), memo=self.memo.get("1.0", "end-1c"))
         with open(CFG, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -297,6 +309,12 @@ class App:
     def start(self):
         if self.worker and self.worker.is_alive():
             return
+        first_step = 1
+        if self.from_picked.get():
+            picked = self.box.curselection()
+            if not picked:
+                raise ValueError("시작할 단계를 목록에서 선택하세요.")
+            first_step = picked[0] + 1
         chosen = self.choose_line()
         if chosen is None:
             return
@@ -308,7 +326,12 @@ class App:
             raise ValueError("숫자 설정을 확인하세요.")
         if not self.steps:
             raise ValueError("클릭 순서를 먼저 추가하세요.")
-        expand(self.steps, count)  # 반복 짝 확인
+        typing, size = float(v["typing"]), int(v["size"])
+        if typing < 0 or size < 1:
+            raise ValueError("입력 간격은 0 이상, 글자 수는 1 이상이어야 합니다.")
+        plan = expand(self.steps, count)  # 반복 짝 확인
+        if not any(i >= first_step for i, _, _ in plan):
+            raise ValueError("선택한 단계 뒤에 실행할 동작이 없습니다.")
         lines = self.memo.get("1.0", "end-1c").split("\n")
         jobs = []
         for n, line in enumerate(lines[first - 1:], first):
@@ -328,7 +351,7 @@ class App:
         self.memo.config(state="disabled")
         self.start_btn.config(state="disabled")
         args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
-                list(self.steps))
+                list(self.steps), first_step, typing, size)
         self.worker = threading.Thread(target=self.run, args=args, daemon=True)
         self.worker.start()
 
@@ -355,36 +378,42 @@ class App:
             adb("shell", "monkey", "-p", quote(pkg), "-c", "android.intent.category.LAUNCHER", "1")
             self.pause(wait + 2)
 
-    def type_into(self, p, text, wait):
+    def type_into(self, p, text, wait, typing, size):
         self.tap(p, wait)
         adb("shell", "input", "keyevent", "123")  # 커서를 끝으로
         adb("shell", "input", "keyevent", *["67"] * 60)  # 남아 있는 글자 지우기
         self.pause(0.5)  # 지우기가 끝난 뒤에 입력
-        for ch in text:  # 한 번에 보내면 글자가 빠지므로 한 글자씩
-            adb("shell", "input", "text", quote("%s" if ch == " " else ch))
-            self.pause(0.15)
+        for k in range(0, len(text), size):  # 여러 글자를 한 번에 보내면 빠질 수 있다
+            for part in chunks(text[k:k + size]):
+                adb("shell", "input", "text", quote(part))
+            self.pause(typing)
         self.pause(wait)
 
     def done(self, n):
         self.vars["line"].set(str(n + 1))
         self.save()
 
-    def run(self, jobs, count, gap, wait, load, pkg, relaunch, steps):
+    def run(self, jobs, count, gap, wait, load, pkg, relaunch, steps, first_step, typing, size):
         result = "모든 줄 완료"
         try:
-            if not relaunch:
+            resume = first_step > 1  # 중간부터면 지금 화면을 그대로 쓴다
+            if not relaunch and not resume:
                 self.launch(pkg, wait)
             for n, user, pw in jobs:
                 self.ui(lambda n=n: self.mark(n, f"{n}번째 줄 진행 중"))
-                if relaunch:
+                if relaunch and not resume:
                     self.launch(pkg, wait)
-                for i, r, (kind, *at) in expand(steps, count):
+                plan = expand(steps, count)
+                if resume:
+                    plan = plan[next(k for k, p in enumerate(plan) if p[0] >= first_step):]
+                    resume = False
+                for i, r, (kind, *at) in plan:
                     text = f"{n}번째 줄 - {i}번 {NAMES[kind]}" + (f" (반복 {r}/{count})" if r else "")
                     self.ui(lambda text=text: self.status.config(text=text))
                     if kind == "tap":
                         self.tap(at, wait)
                     elif kind in ("id", "pw"):
-                        self.type_into(at, user if kind == "id" else pw, wait)
+                        self.type_into(at, user if kind == "id" else pw, wait, typing, size)
                     elif kind == "sleep":
                         self.pause(load)
                     else:
