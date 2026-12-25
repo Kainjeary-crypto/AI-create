@@ -65,13 +65,6 @@ def quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def chunks(text):
-    """'input text'는 %s를 공백으로 바꾸므로 % 뒤에서 끊어서 보낸다."""
-    parts = text.split("%")
-    out = [p + "%" for p in parts[:-1]] + [parts[-1]]
-    return [p.replace(" ", "%s") for p in out if p]
-
-
 def split_line(line, common_pw):
     """'아이디,비번' / '아이디<탭>비번' / '아이디 비번' / '아이디'(공통 비번)"""
     line = line.strip()
@@ -366,9 +359,10 @@ class App:
         self.tap(p, wait)
         adb("shell", "input", "keyevent", "123")  # 커서를 끝으로
         adb("shell", "input", "keyevent", *["67"] * 60)  # 남아 있는 글자 지우기
-        for part in chunks(text):
-            self.pause(0)
-            adb("shell", "input", "text", quote(part))
+        self.pause(0.5)  # 지우기가 끝난 뒤에 입력
+        for ch in text:  # 한 번에 보내면 글자가 빠지므로 한 글자씩
+            adb("shell", "input", "text", quote("%s" if ch == " " else ch))
+            self.pause(0.15)
         self.pause(wait)
 
     def done(self, n):
