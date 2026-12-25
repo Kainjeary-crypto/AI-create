@@ -6,7 +6,8 @@ from tkinter import messagebox
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CFG = os.path.join(HERE, "settings.json")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-NAMES = {"tap": "클릭", "id": "아이디 입력", "pw": "비밀번호 입력", "swipe": "스와이프", "sleep": "긴 대기"}
+NAMES = {"tap": "클릭", "id": "아이디 입력", "pw": "비밀번호 입력", "swipe": "스와이프", "sleep": "긴 대기",
+         "loop": "▼ 반복 시작", "end": "▲ 반복 끝"}
 
 
 def old_steps(cfg):
@@ -18,9 +19,30 @@ def old_steps(cfg):
         steps += [["tap", *p["login"]], ["sleep"]]
     steps += [["tap", *q] for q in many("before")]
     if "swipe" in p and "end" in p:
-        steps.append(["swipe", *p["swipe"], *p["end"]])
+        steps += [["loop"], ["swipe", *p["swipe"], *p["end"]], ["end"]]
     steps += [["tap", *q] for q in many("after") + cfg.get("logout", [])]
     return steps
+
+
+def expand(steps, count):
+    """반복 시작~끝 사이를 count번 펼친다. (목록 번호, 회차, 단계) 목록을 돌려준다."""
+    out, start = [], None
+    for i, step in enumerate(steps):
+        if step[0] == "loop":
+            if start is not None:
+                raise ValueError("'반복 시작' 안에 또 '반복 시작'이 있습니다.")
+            start = i
+        elif step[0] == "end":
+            if start is None:
+                raise ValueError("'반복 끝' 앞에 '반복 시작'이 없습니다.")
+            for r in range(1, count + 1):
+                out += [(j + 1, r, steps[j]) for j in range(start + 1, i)]
+            start = None
+        elif start is None:
+            out.append((i + 1, 0, step))
+    if start is not None:
+        raise ValueError("'반복 끝'을 추가하세요.")
+    return out
 
 
 def tool(name):
@@ -78,7 +100,7 @@ class App:
         top.pack(fill="x", padx=8, pady=4)
         self.vars = {}
         fields = [("pkg", "앱 패키지명", ""), ("common", "공통 비밀번호", ""),
-                  ("count", "스와이프 횟수", "20"), ("gap", "스와이프 간격(초)", "1.0"),
+                  ("count", "반복 횟수", "20"), ("gap", "스와이프 후 대기(초)", "1.0"),
                   ("wait", "클릭 후 대기(초)", "1.5"), ("load", "긴 대기(초)", "5"),
                   ("line", "다음에 쓸 줄", "1")]
         for i, (key, label, default) in enumerate(fields):
@@ -96,11 +118,21 @@ class App:
                             ("swipe", "스와이프"), ("sleep", "긴 대기")):
             tk.Button(add, text=label, command=self.safe(lambda k=kind: self.add(k))).pack(side="left", expand=True, fill="x")
 
-        self.box = tk.Listbox(root, height=10)
+        loop = tk.Frame(root)
+        loop.pack(fill="x", padx=8)
+        for kind, label in (("loop", "반복 시작"), ("end", "반복 끝")):
+            tk.Button(loop, text=label, command=self.safe(lambda k=kind: self.add(k))).pack(side="left", expand=True, fill="x")
+
+        self.live = tk.BooleanVar(value=cfg.get("live", True))
+        tk.Checkbutton(root, text="좌표를 찍으면 폰에서도 바로 실행", variable=self.live).pack(anchor="w", padx=8)
+
+        self.box = tk.Listbox(root, height=10, exportselection=False, selectmode="extended")
         self.box.pack(fill="x", padx=8)
         edit = tk.Frame(root)
         edit.pack(fill="x", padx=8, pady=2)
         tk.Button(edit, text="선택 삭제", command=self.safe(self.delete)).pack(side="left")
+        tk.Button(edit, text="선택 해제",
+                  command=lambda: self.box.selection_clear(0, "end")).pack(side="left", padx=(4, 0))
         tk.Button(edit, text="전부 지우기", command=self.safe(self.clear)).pack(side="left", padx=4)
         self.refresh()
 
@@ -130,7 +162,7 @@ class App:
 
     def save(self):
         data = {k: v.get() for k, v in self.vars.items()}
-        data.update(steps=self.steps, relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"))
+        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"))
         with open(CFG, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -143,11 +175,32 @@ class App:
         self.box.delete(0, "end")
         for i, step in enumerate(self.steps, 1):
             self.box.insert("end", f"{i}. {NAMES[step[0]]} {tuple(step[1:]) if step[1:] else ''}")
-        self.box.see("end")
 
     def changed(self):
         self.refresh()
         self.save()
+
+    def insert(self, step):
+        """선택한 단계가 있으면 그 위에, 없으면 맨 끝에 넣는다. 선택은 유지한다."""
+        picked = self.box.curselection()
+        at = picked[0] if picked else len(self.steps)
+        self.steps.insert(at, step)
+        self.changed()
+        if picked:
+            self.box.selection_set(at + 1)
+            self.box.see(at + 1)
+        else:
+            self.box.see("end")
+
+    def record(self, step):
+        """목록에 넣고, 켜져 있으면 폰에서도 한 번 실행해 다음 화면으로 넘긴다."""
+        self.insert(step)
+        if self.live.get():
+            kind, *at = step
+            if kind == "swipe":
+                adb("shell", "input", "swipe", *map(str, at), "300")
+            else:
+                adb("shell", "input", "swipe", *map(str, at), *map(str, at), "100")
 
     def delete(self):
         for i in reversed(self.box.curselection() or (len(self.steps) - 1,)):
@@ -161,17 +214,16 @@ class App:
             self.changed()
 
     def add(self, kind):
-        if kind == "sleep":
-            self.steps.append(["sleep"])
-            self.changed()
+        if kind in ("sleep", "loop", "end"):
+            self.insert([kind])
         elif kind == "swipe":
             def start(a):
                 self.pick("스와이프 끝점(위쪽)을 클릭하세요",
-                          lambda b: (self.steps.append(["swipe", *a, *b]), self.changed()))
+                          lambda b: self.record(["swipe", *a, *b]))
             self.pick("스와이프 시작점(아래쪽)을 클릭하세요", start)
         else:
             self.pick("누를 지점을 클릭하세요",
-                      lambda p: (self.steps.append([kind, *p]), self.changed()))
+                      lambda p: self.record([kind, *p]))
 
     def screenshot(self):
         img = tk.PhotoImage(data=adb("exec-out", "screencap", "-p"))
@@ -190,7 +242,7 @@ class App:
 
         def clicked(e):
             win.destroy()
-            then([e.x * k, e.y * k])
+            self.safe(lambda: then([e.x * k, e.y * k]))()
         label.bind("<Button-1>", clicked)
 
     def current_app(self):
@@ -263,6 +315,7 @@ class App:
             raise ValueError("숫자 설정을 확인하세요.")
         if not self.steps:
             raise ValueError("클릭 순서를 먼저 추가하세요.")
+        expand(self.steps, count)  # 반복 짝 확인
         lines = self.memo.get("1.0", "end-1c").split("\n")
         jobs = []
         for n, line in enumerate(lines[first - 1:], first):
@@ -301,7 +354,7 @@ class App:
 
     def tap(self, p, wait):
         self.pause(0)
-        adb("shell", "input", "tap", str(p[0]), str(p[1]))
+        adb("shell", "input", "swipe", *map(str, p), *map(str, p), "100")
         self.pause(wait)
 
     def launch(self, pkg, wait):
@@ -331,7 +384,9 @@ class App:
                 self.ui(lambda n=n: self.mark(n, f"{n}번째 줄 진행 중"))
                 if relaunch:
                     self.launch(pkg, wait)
-                for kind, *at in steps:
+                for i, r, (kind, *at) in expand(steps, count):
+                    text = f"{n}번째 줄 - {i}번 {NAMES[kind]}" + (f" (반복 {r}/{count})" if r else "")
+                    self.ui(lambda text=text: self.status.config(text=text))
                     if kind == "tap":
                         self.tap(at, wait)
                     elif kind in ("id", "pw"):
@@ -339,10 +394,9 @@ class App:
                     elif kind == "sleep":
                         self.pause(load)
                     else:
-                        for _ in range(count):
-                            self.pause(0)
-                            adb("shell", "input", "swipe", *map(str, at), "300")
-                            self.pause(gap)
+                        self.pause(0)
+                        adb("shell", "input", "swipe", *map(str, at), "300")
+                        self.pause(gap)
                 self.ui(lambda n=n: self.done(n))  # 순서가 모두 끝나야 다음 줄
         except InterruptedError:
             result = "정지됨"
