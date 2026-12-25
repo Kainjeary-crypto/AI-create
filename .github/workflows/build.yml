@@ -38,7 +38,7 @@ jobs:
           $files = Get-ChildItem -Filter *.py
           if (-not $files) { throw "No .py file in the repository root" }
           foreach ($f in $files) {
-            pyinstaller --onefile --clean --noconfirm --name $f.BaseName $f.FullName
+            pyinstaller --onefile --noconsole --clean --noconfirm --name $f.BaseName $f.FullName
             if ($LASTEXITCODE -ne 0) { throw "Build failed: $($f.Name)" }
           }
           Compress-Archive -Path dist\*.exe -DestinationPath exe.zip -Force
