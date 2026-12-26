@@ -115,9 +115,11 @@ class App:
         pre.pack(fill="x", padx=8, pady=(6, 0))
         tk.Label(pre, text="프리셋").pack(side="left")
         self.preset = tk.StringVar(value=cfg.get("preset", ""))
-        self.preset_box = ttk.Combobox(pre, textvariable=self.preset, width=24,
+        self.preset_box = ttk.Combobox(pre, textvariable=self.preset, width=12,
                                        postcommand=self.safe(self.list_presets))
         self.preset_box.pack(side="left", padx=4)
+        self.new_btn = tk.Button(pre, text="새로 만들기", command=self.safe(self.new_preset))
+        self.new_btn.pack(side="left", padx=(0, 4))
         tk.Button(pre, text="저장", command=self.safe(self.save_preset)).pack(side="left")
         self.load_btn = tk.Button(pre, text="불러오기", command=self.safe(self.load_preset))
         self.load_btn.pack(side="left", padx=4)
@@ -125,7 +127,7 @@ class App:
 
         top = tk.Frame(root)
         top.pack(fill="x", padx=8, pady=4)
-        self.vars = {}
+        self.vars, self.defaults = {}, {}
         fields = [("pkg", "앱 패키지명", ""), ("common", "공통 비밀번호", ""),
                   ("count", "반복 횟수", "20"), ("gap", "스와이프 후 대기(초)", "1.0"),
                   ("wait", "클릭 후 대기(초)", "1.5"), ("load", "긴 대기(초)", "5"),
@@ -133,6 +135,7 @@ class App:
                   ("size", "한 번에 입력할 글자 수", "1")]
         for i, (key, label, default) in enumerate(fields):
             tk.Label(top, text=label).grid(row=i, column=0, sticky="w")
+            self.defaults[key] = default
             self.vars[key] = tk.StringVar(value=cfg.get(key, default))
             tk.Entry(top, textvariable=self.vars[key], width=30,
                      show="*" if key == "common" else "").grid(row=i, column=1, sticky="w")
@@ -208,6 +211,22 @@ class App:
         if not name:
             raise ValueError("프리셋 이름을 입력하거나 목록에서 고르세요.")
         return name
+
+    def new_preset(self):
+        """순서 목록과 설정값을 처음 상태로 되돌린다. 메모장과 '다음에 쓸 줄'은 그대로 둔다."""
+        if self.worker and self.worker.is_alive():
+            return
+        if not messagebox.askyesno("확인", "순서와 설정을 비우고 새로 만들까요?\n저장하지 않은 내용은 사라집니다."):
+            return
+        for key, var in self.vars.items():
+            if key != "line":
+                var.set(self.defaults[key])
+        self.live.set(True)
+        self.relaunch.set(False)
+        self.steps = []
+        self.preset.set("")
+        self.changed()
+        self.status.config(text="새 프리셋: 설정 후 이름을 입력하고 저장하세요")
 
     def save_preset(self):
         """순서 목록과 설정값을 저장한다. 메모장과 '다음에 쓸 줄'은 넣지 않는다."""
@@ -422,6 +441,7 @@ class App:
         self.start_btn.config(state="disabled")
         self.test_btn.config(state="disabled")
         self.load_btn.config(state="disabled")
+        self.new_btn.config(state="disabled")
         args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
                 list(self.steps), first_step, typing, size, testing)
         self.worker = threading.Thread(target=self.run, args=args, daemon=True)
@@ -501,6 +521,7 @@ class App:
         self.start_btn.config(state="normal")
         self.test_btn.config(state="normal")
         self.load_btn.config(state="normal")
+        self.new_btn.config(state="normal")
         self.status.config(text=message)
         self.save()
 
