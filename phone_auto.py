@@ -399,13 +399,14 @@ class App:
         picked = self.box.curselection()
         if not picked:
             raise ValueError("시작할 단계를 목록에서 선택하세요.")
-        self.start(picked[0] + 1)
+        self.start(testing=True)
 
-    def start(self, first_step=None):
+    def start(self, testing=False):
+        """1개 선택: 첫 아이디만 거기서부터. 여러 개 선택: 선택한 것만 정지할 때까지 반복."""
         if self.worker and self.worker.is_alive():
             return
-        testing = first_step is not None
-        first_step = first_step or 1
+        picked = self.box.curselection()
+        first_step = picked[0] + 1 if picked else 1
         v = {key: var.get() for key, var in self.vars.items()}
         count, first = int(v["count"]), int(v["line"])
         gap, wait, load = float(v["gap"]), float(v["wait"]), float(v["load"])
@@ -416,6 +417,20 @@ class App:
         typing, size = float(v["typing"]), int(v["size"])
         if typing < 0 or size < 1:
             raise ValueError("입력 간격은 0 이상, 글자 수는 1 이상이어야 합니다.")
+        repeat = not testing and len(picked) > 1
+        if repeat:  # 반복 시작/끝 표시는 동작이 아니므로 뺀다
+            chosen = [(i + 1, self.steps[i]) for i in picked if self.steps[i][0] not in ("loop", "end")]
+            if not chosen:
+                raise ValueError("반복할 동작을 선택하세요.")
+            user = pw = ""
+            if any(step[0] in ("id", "pw") for _, step in chosen):
+                lines = self.memo.get("1.0", "end-1c").split("\n")
+                line = lines[first - 1] if first <= len(lines) else ""
+                user, pw = split_line(line, v["common"]) if line.strip() else ("", "")
+                if not user or not pw or not all(t.isascii() and t.isprintable() for t in (user, pw)):
+                    raise ValueError(f"{first}번째 줄의 아이디/비밀번호를 확인하세요.")
+            self.launch_worker(self.run_repeat, (chosen, user, pw, gap, wait, load, typing, size))
+            return
         plan = expand(self.steps, count)  # 반복 짝 확인
         if not any(i >= first_step for i, _, _ in plan):
             raise ValueError("선택한 단계 뒤에 실행할 동작이 없습니다.")
@@ -434,6 +449,13 @@ class App:
             raise ValueError("처리할 줄이 없습니다.")
         if testing:
             jobs = jobs[:1]
+        args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
+                list(self.steps), first_step, typing, size, testing)
+        self.launch_worker(self.run, args)
+        if not testing:  # 선택이 남아 있으면 다음 시작 때도 중간부터 가므로 풀어둔다
+            self.box.selection_clear(0, "end")
+
+    def launch_worker(self, target, args):
         adb("get-state")  # 연결 확인
         self.save()
         self.stop.clear()
@@ -442,10 +464,37 @@ class App:
         self.test_btn.config(state="disabled")
         self.load_btn.config(state="disabled")
         self.new_btn.config(state="disabled")
-        args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
-                list(self.steps), first_step, typing, size, testing)
-        self.worker = threading.Thread(target=self.run, args=args, daemon=True)
+        self.worker = threading.Thread(target=target, args=args, daemon=True)
         self.worker.start()
+
+    def do(self, kind, at, user, pw, gap, wait, load, typing, size):
+        if kind == "tap":
+            self.tap(at, wait)
+        elif kind in ("id", "pw"):
+            self.type_into(at, user if kind == "id" else pw, wait, typing, size)
+        elif kind == "sleep":
+            self.pause(load)
+        else:
+            self.pause(0)
+            adb("shell", "input", "swipe", *map(str, at), "300")
+            self.pause(gap)
+
+    def run_repeat(self, chosen, user, pw, gap, wait, load, typing, size):
+        """선택한 단계만 정지를 누를 때까지 반복한다. 다음 줄로 넘기지 않는다."""
+        result, r = "정지됨", 0
+        try:
+            while True:
+                r += 1
+                for i, (kind, *at) in chosen:
+                    self.pause(0)
+                    text = f"선택 반복 {r}회차 - {i}번 {NAMES[kind]}"
+                    self.ui(lambda text=text: self.status.config(text=text))
+                    self.do(kind, at, user, pw, gap, wait, load, typing, size)
+        except InterruptedError:
+            pass
+        except Exception as e:
+            result = f"오류: {e}"
+        self.ui(lambda: self.finish(result))
 
     def ui(self, fn):
         self.root.after(0, fn)
@@ -486,28 +535,21 @@ class App:
     def run(self, jobs, count, gap, wait, load, pkg, relaunch, steps, first_step, typing, size, testing):
         result = "테스트 완료" if testing else "모든 줄 완료"
         try:
-            if not relaunch and not testing:
+            resume = first_step > 1  # 중간부터 할 때는 지금 화면을 그대로 쓴다
+            if not relaunch and not testing and not resume:
                 self.launch(pkg, wait)
             for n, user, pw in jobs:
                 self.ui(lambda n=n: self.mark(n, f"{n}번째 줄 진행 중"))
-                if relaunch and not testing:
+                if relaunch and not testing and not resume:
                     self.launch(pkg, wait)
                 plan = expand(steps, count)
-                if testing:
+                if testing or resume:
                     plan = plan[next(k for k, p in enumerate(plan) if p[0] >= first_step):]
+                    resume = False  # 다음 아이디부터는 처음부터
                 for i, r, (kind, *at) in plan:
                     text = f"{n}번째 줄 - {i}번 {NAMES[kind]}" + (f" (반복 {r}/{count})" if r else "")
                     self.ui(lambda text=text: self.status.config(text=text))
-                    if kind == "tap":
-                        self.tap(at, wait)
-                    elif kind in ("id", "pw"):
-                        self.type_into(at, user if kind == "id" else pw, wait, typing, size)
-                    elif kind == "sleep":
-                        self.pause(load)
-                    else:
-                        self.pause(0)
-                        adb("shell", "input", "swipe", *map(str, at), "300")
-                        self.pause(gap)
+                    self.do(kind, at, user, pw, gap, wait, load, typing, size)
                 if not testing:  # 테스트는 다음 줄로 넘기지 않는다
                     self.ui(lambda n=n: self.done(n))  # 순서가 모두 끝나야 다음 줄
         except InterruptedError:
