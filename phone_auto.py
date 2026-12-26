@@ -1,10 +1,11 @@
 import json, os, shutil, subprocess, sys, threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 # exe로 실행하면 __file__은 임시 폴더를 가리키므로 exe 위치를 기준으로 한다.
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CFG = os.path.join(HERE, "settings.json")
+PRESETS = os.path.join(HERE, "presets.json")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NAMES = {"tap": "클릭", "id": "아이디 입력", "pw": "비밀번호 입력", "swipe": "스와이프", "sleep": "긴 대기",
          "loop": "▼ 반복 시작", "end": "▲ 반복 끝"}
@@ -43,6 +44,20 @@ def expand(steps, count):
     if start is not None:
         raise ValueError("'반복 끝'을 추가하세요.")
     return out
+
+
+def load_presets():
+    if not os.path.exists(PRESETS):
+        return {}
+    with open(PRESETS, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path, data):
+    """쓰는 도중에 꺼져도 기존 파일이 깨지지 않게 임시 파일을 거쳐 저장한다."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(path + ".tmp", path)
 
 
 def tool(name):
@@ -95,6 +110,18 @@ class App:
             with open(CFG, encoding="utf-8") as f:
                 cfg = json.load(f)
         self.steps = cfg["steps"] if "steps" in cfg else old_steps(cfg)
+
+        pre = tk.Frame(root)
+        pre.pack(fill="x", padx=8, pady=(6, 0))
+        tk.Label(pre, text="프리셋").pack(side="left")
+        self.preset = tk.StringVar(value=cfg.get("preset", ""))
+        self.preset_box = ttk.Combobox(pre, textvariable=self.preset, width=24,
+                                       postcommand=self.safe(self.list_presets))
+        self.preset_box.pack(side="left", padx=4)
+        tk.Button(pre, text="저장", command=self.safe(self.save_preset)).pack(side="left")
+        self.load_btn = tk.Button(pre, text="불러오기", command=self.safe(self.load_preset))
+        self.load_btn.pack(side="left", padx=4)
+        tk.Button(pre, text="삭제", command=self.safe(self.delete_preset)).pack(side="left")
 
         top = tk.Frame(root)
         top.pack(fill="x", padx=8, pady=4)
@@ -169,9 +196,60 @@ class App:
 
     def save(self):
         data = {k: v.get() for k, v in self.vars.items()}
-        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"))
-        with open(CFG, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"),
+                    preset=self.preset.get())
+        write_json(CFG, data)
+
+    def list_presets(self):
+        self.preset_box["values"] = sorted(load_presets())
+
+    def preset_name(self):
+        name = self.preset.get().strip()
+        if not name:
+            raise ValueError("프리셋 이름을 입력하거나 목록에서 고르세요.")
+        return name
+
+    def save_preset(self):
+        """순서 목록과 설정값을 저장한다. 메모장과 '다음에 쓸 줄'은 넣지 않는다."""
+        name, presets = self.preset_name(), load_presets()
+        if name in presets and not messagebox.askyesno("확인", f"'{name}' 프리셋을 덮어쓸까요?"):
+            return
+        data = {k: v.get() for k, v in self.vars.items() if k != "line"}
+        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get())
+        presets[name] = data
+        write_json(PRESETS, presets)
+        self.preset.set(name)
+        self.save()
+        self.status.config(text=f"'{name}' 프리셋을 저장했습니다")
+
+    def load_preset(self):
+        if self.worker and self.worker.is_alive():
+            return
+        name, presets = self.preset_name(), load_presets()
+        if name not in presets:
+            raise ValueError(f"'{name}' 프리셋이 없습니다.")
+        data = presets[name]
+        for key, var in self.vars.items():
+            if key != "line" and key in data:
+                var.set(data[key])
+        self.live.set(data.get("live", True))
+        self.relaunch.set(data.get("relaunch", False))
+        self.steps = [list(step) for step in data.get("steps", [])]
+        self.preset.set(name)
+        self.changed()
+        self.status.config(text=f"'{name}' 프리셋을 불러왔습니다")
+
+    def delete_preset(self):
+        name, presets = self.preset_name(), load_presets()
+        if name not in presets:
+            raise ValueError(f"'{name}' 프리셋이 없습니다.")
+        if not messagebox.askyesno("확인", f"'{name}' 프리셋을 삭제할까요?"):
+            return
+        del presets[name]
+        write_json(PRESETS, presets)
+        self.preset.set("")
+        self.save()
+        self.status.config(text=f"'{name}' 프리셋을 삭제했습니다")
 
     def close(self):
         self.stop.set()
@@ -343,6 +421,7 @@ class App:
         self.memo.config(state="disabled")
         self.start_btn.config(state="disabled")
         self.test_btn.config(state="disabled")
+        self.load_btn.config(state="disabled")
         args = (jobs, count, gap, wait, load, v["pkg"].strip(), self.relaunch.get(),
                 list(self.steps), first_step, typing, size, testing)
         self.worker = threading.Thread(target=self.run, args=args, daemon=True)
@@ -421,6 +500,7 @@ class App:
         self.memo.config(state="normal")
         self.start_btn.config(state="normal")
         self.test_btn.config(state="normal")
+        self.load_btn.config(state="normal")
         self.status.config(text=message)
         self.save()
 
