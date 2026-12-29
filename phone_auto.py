@@ -302,7 +302,7 @@ class App:
         if self.live.get():
             kind, *at = step
             if kind == "swipe":
-                adb("shell", "input", "swipe", *map(str, at), "300")
+                self.swipe(at)
             else:
                 adb("shell", "input", "swipe", *map(str, at), *map(str, at), "100")
 
@@ -335,10 +335,8 @@ class App:
         if kind in ("sleep", "loop", "end"):
             self.insert([kind])
         elif kind == "swipe":
-            def start(a):
-                self.pick("스와이프 끝점(위쪽)을 클릭하세요",
-                          lambda b: self.record(["swipe", *a, *b]))
-            self.pick("스와이프 시작점(아래쪽)을 클릭하세요", start)
+            self.pick("마우스로 끌어서 스와이프하세요",
+                      lambda g: self.record(["swipe", *g]), drag=True)
         else:
             self.pick("누를 지점을 클릭하세요",
                       lambda p: self.record([kind, *p]))
@@ -347,21 +345,51 @@ class App:
         img = tk.PhotoImage(data=adb("exec-out", "screencap", "-p"))
         return img
 
-    def pick(self, title, then):
+    def pick(self, title, then, drag=False):
         img = self.screenshot()
         k = max(1, -(-img.height() // (self.root.winfo_screenheight() - 120)))
         small = img.subsample(k)
         win = tk.Toplevel(self.root)
         win.title(title)
         win.geometry("+0+0")
-        label = tk.Label(win, image=small, bd=0, cursor="crosshair")
+        label = tk.Canvas(win, width=small.width(), height=small.height(),
+                          bd=0, highlightthickness=0, cursor="crosshair")
+        label.create_image(0, 0, image=small, anchor="nw")
         label.image = small
         label.pack()
 
         def clicked(e):
             win.destroy()
             self.safe(lambda: then([e.x * k, e.y * k]))()
-        label.bind("<Button-1>", clicked)
+
+        began = []
+
+        def pressed(e):
+            began[:] = [e.x, e.y, e.time]
+
+        def moved(e):
+            if began:  # 끄는 동안 선을 보여준다
+                label.delete("line")
+                label.create_line(*began[:2], e.x, e.y, fill="red", width=3, arrow="last", tags="line")
+
+        def released(e):
+            if not began:
+                return
+            x, y, t = began
+            began.clear()
+            if abs(e.x - x) + abs(e.y - y) < 10:  # 그냥 클릭한 건 무시
+                label.delete("line")
+                return
+            ms = min(max(e.time - t, 100), 3000)
+            win.destroy()
+            self.safe(lambda: then([x * k, y * k, e.x * k, e.y * k, ms]))()
+
+        if drag:
+            label.bind("<ButtonPress-1>", pressed)
+            label.bind("<B1-Motion>", moved)
+            label.bind("<ButtonRelease-1>", released)
+        else:
+            label.bind("<Button-1>", clicked)
 
     def current_app(self):
         out = adb("shell", "dumpsys", "window").decode(errors="replace")
@@ -476,7 +504,7 @@ class App:
             self.pause(load)
         else:
             self.pause(0)
-            adb("shell", "input", "swipe", *map(str, at), "300")
+            self.swipe(at)
             self.pause(gap)
 
     def run_repeat(self, chosen, user, pw, gap, wait, load, typing, size):
@@ -506,6 +534,11 @@ class App:
     def pause(self, sec):
         if self.stop.wait(sec):
             raise InterruptedError
+
+    def swipe(self, at):
+        """[x1, y1, x2, y2, 걸리는 시간(ms)]. 예전에 저장한 좌표 4개짜리는 300ms."""
+        x1, y1, x2, y2, ms = [*at, 300][:5]
+        adb("shell", "input", "swipe", *map(str, (x1, y1, x2, y2, ms)))
 
     def tap(self, p, wait):
         self.pause(0)
