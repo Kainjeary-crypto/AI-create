@@ -131,8 +131,8 @@ class App:
         self.worker = None
         root.title("휴대폰 자동화 v2")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"560x{sh - 100}+{sw - 570}+0")
-        root.minsize(520, 640)
+        root.geometry(f"660x{sh - 100}+{max(sw - 670, 0)}+0")
+        root.minsize(620, 640)
 
         cfg = {}
         if os.path.exists(CFG):
@@ -363,11 +363,18 @@ class App:
 
         edit = tk.Frame(page, bg=BG)
         edit.pack(side="bottom", fill="x", pady=(6, 0))
+        row1 = tk.Frame(edit, bg=BG); row1.pack(fill="x")
         for text, command in (("▲ 위로", lambda: self.move(-1)), ("▼ 아래로", lambda: self.move(1)),
-                              ("복제", self.duplicate), ("선택만 1회 실행", self.test_selected_once),
-                              ("선택 삭제", self.delete)):
-            self.button(edit, text, self.safe(command)).pack(side="left", padx=(0, 4))
-        self.button(edit, "전부 지우기", self.safe(self.clear), fg=DANGER).pack(side="right")
+                              ("복제", self.duplicate), ("선택 삭제", self.delete)):
+            self.button(row1, text, self.safe(command), pady=6).pack(side="left", padx=(0, 4))
+        self.button(row1, "전부 지우기", self.safe(self.clear), fg=DANGER, pady=6).pack(side="right")
+        row2 = tk.Frame(edit, bg=BG); row2.pack(fill="x", pady=(6, 0))
+        self.button(row2, "선택만 1회", self.safe(lambda: self.test_selected(True)),
+                    EMERALD, "white", pady=8, font=(FONT, 11, "bold")).pack(
+                        side="left", expand=True, fill="x", padx=(0, 4))
+        self.button(row2, "선택만 무한반복", self.safe(lambda: self.test_selected(False)),
+                    ACCENT, "white", pady=8, font=(FONT, 11, "bold")).pack(
+                        side="left", expand=True, fill="x")
 
         body = tk.Frame(page, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         body.pack(fill="both", expand=True)
@@ -381,7 +388,7 @@ class App:
         self.box.heading("detail", text="좌표 / 설정")
         self.box.column("no", width=52, anchor="center", stretch=False)
         self.box.column("kind", width=150, stretch=False)
-        self.box.column("detail", width=300)
+        self.box.column("detail", width=360)
         for kind, color in KIND_COLORS.items():
             self.box.tag_configure(kind, foreground=color)
         self.box.tag_configure("alt", background="#f1f5f9")
@@ -458,7 +465,7 @@ class App:
         self.changed()
         self.select_indices([i + 1 + offset for offset, i in enumerate(picked)])
 
-    def test_selected_once(self):
+    def test_selected(self, once=True):
         picked = self.selected_indices()
         if not picked:
             raise ValueError("실행할 단계를 선택하세요.")
@@ -475,7 +482,7 @@ class App:
         self.limit = float(v["limit"])
         self.launch_worker(self.run_repeat,
                            (chosen, user, pw, float(v["gap"]), float(v["wait"]),
-                            float(v["load"]), float(v["typing"]), int(v["size"]), True))
+                            float(v["load"]), float(v["typing"]), int(v["size"]), once))
 
     def build_settings(self, page):
         groups = (("앱", (("pkg", "앱 패키지명"), ("common", "공통 비밀번호"))),
@@ -651,11 +658,7 @@ class App:
         if kind in ("sleep", "loop", "end"):
             self.insert([kind])
         elif kind == "swipe":
-            def start(a):
-                self.pick("스와이프 끝점(위쪽)을 클릭하세요",
-                          lambda b: self.record(["swipe", *a, *b,
-                                                 int(float(self.vars["swipe_ms"].get())), 1]))
-            self.pick("스와이프 시작점(아래쪽)을 클릭하세요", start)
+            self.pick_swipe()
         elif kind == "check":
             def chosen(p):
                 x, y = p
@@ -690,6 +693,67 @@ class App:
             win.destroy()
             self.safe(lambda: then([e.x * k, e.y * k]))()
         label.bind("<Button-1>", clicked)
+
+    def pick_swipe(self):
+        """스크린샷 위에서 드래그 제스처 또는 마우스 휠로 스와이프 좌표를 추가한다."""
+        img = self.shot = self.screenshot()
+        k = max(1, -(-img.height() // (self.root.winfo_screenheight() - 120)))
+        small = img.subsample(k)
+        win = tk.Toplevel(self.root)
+        win.title("드래그: 시작→끝 / 휠: 커서 위치에서 스크롤 스와이프 (Esc 취소)")
+        win.geometry("+0+0")
+        canvas = tk.Canvas(win, width=small.width(), height=small.height(),
+                           bd=0, highlightthickness=0, cursor="crosshair")
+        canvas.pack()
+        canvas.create_image(0, 0, anchor="nw", image=small)
+        canvas.image = small
+        state = {"start": None, "line": None, "wheel": 0, "pos": None, "job": None}
+
+        def finish(a, b, repeat=1):
+            win.destroy()
+            self.safe(lambda: self.record(
+                ["swipe", a[0] * k, a[1] * k, b[0] * k, b[1] * k,
+                 int(float(self.vars["swipe_ms"].get())), repeat]))()
+
+        def press(e):
+            state["start"] = (e.x, e.y)
+            state["line"] = canvas.create_line(e.x, e.y, e.x, e.y,
+                                               fill="#f59e0b", width=4, arrow="last")
+
+        def drag(e):
+            if state["line"]:
+                canvas.coords(state["line"], *state["start"], e.x, e.y)
+
+        def release(e):
+            if state["start"] and (abs(e.x - state["start"][0]) > 10
+                                   or abs(e.y - state["start"][1]) > 10):
+                finish(state["start"], (e.x, e.y))
+
+        def wheel(e):
+            # 휠 한 칸 = 스와이프 1회, 방향은 휠 방향과 동일하게
+            delta = 1 if e.delta > 0 else -1
+            state["wheel"] += delta
+            state["pos"] = (e.x, e.y)
+            if state["job"]:
+                win.after_cancel(state["job"])
+            def commit():
+                count = abs(state["wheel"])
+                x, y = state["pos"]
+                dist = small.height() // 3
+                if state["wheel"] > 0:   # 휠 위로 = 아래에서 위로 스와이프
+                    finish((x, min(y + dist // 2, small.height() - 1)),
+                           (x, max(y - dist // 2, 0)), count)
+                else:                    # 휠 아래로 = 위에서 아래로 스와이프
+                    finish((x, max(y - dist // 2, 0)),
+                           (x, min(y + dist // 2, small.height() - 1)), count)
+            state["job"] = win.after(700, commit)
+
+        canvas.bind("<ButtonPress-1>", press)
+        canvas.bind("<B1-Motion>", drag)
+        canvas.bind("<ButtonRelease-1>", release)
+        canvas.bind("<MouseWheel>", wheel)
+        win.bind("<Escape>", lambda e: win.destroy())
+        canvas.focus_set()
 
     def current_app(self):
         out = adb("shell", "dumpsys", "window").decode(errors="replace")
