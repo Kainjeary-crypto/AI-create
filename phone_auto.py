@@ -7,7 +7,12 @@ HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", 
 CFG = os.path.join(HERE, "settings.json")
 PRESETS = os.path.join(HERE, "presets.json")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-BG, FONT = "#eef0f4", "맑은 고딕"
+BG, FONT = "#e2e8f0", "맑은 고딕"
+NAVY, CARD, BORDER = "#0f172a", "white", "#94a3b8"
+ACCENT, EMERALD, DANGER, WARNING = "#1d4ed8", "#047857", "#b91c1c", "#b45309"
+TEXT, SUB = "#0f172a", "#475569"
+KIND_COLORS = {"tap": "#1d4ed8", "id": "#7e22ce", "pw": "#7e22ce", "swipe": "#047857",
+               "sleep": "#475569", "check": "#b45309", "loop": "#b91c1c", "end": "#b91c1c"}
 NAMES = {"tap": "클릭", "id": "아이디 입력", "pw": "비밀번호 입력", "swipe": "스와이프", "sleep": "긴 대기", "check": "화면 확인",
          "loop": "▼ 반복 시작", "end": "▲ 반복 끝"}
 
@@ -124,9 +129,10 @@ class App:
     def __init__(self, root):
         self.root, self.stop = root, threading.Event()
         self.worker = None
-        root.title("휴대폰 자동화")
+        root.title("휴대폰 자동화 v2")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"520x{sh - 100}+{sw - 530}+0")
+        root.geometry(f"560x{sh - 100}+{sw - 570}+0")
+        root.minsize(520, 640)
 
         cfg = {}
         if os.path.exists(CFG):
@@ -136,7 +142,7 @@ class App:
 
         self.vars, self.defaults = {}, {}
         for key, default in (("pkg", ""), ("common", ""), ("count", "20"), ("gap", "1.0"), ("wait", "1.5"),
-                             ("load", "5"), ("limit", "15"), ("typing", "0.05"), ("size", "1")):
+                             ("load", "5"), ("limit", "15"), ("typing", "0.05"), ("size", "1"), ("speed", "1"), ("swipe_ms", "500")):
             self.defaults[key] = default
             self.vars[key] = tk.StringVar(value=cfg.get(key, default))
         self.relaunch = tk.BooleanVar(value=cfg.get("relaunch", False))
@@ -148,9 +154,14 @@ class App:
         root.configure(bg=BG)
         root.option_add("*Font", (FONT, 10))
         style.configure(".", background=BG, font=(FONT, 10))
-        style.configure("TNotebook", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(20, 7), background="#dde1e8")
-        style.map("TNotebook.Tab", background=[("selected", "white")])
+        style.configure("TNotebook", borderwidth=0, background=BG)
+        style.configure("TNotebook.Tab", padding=(22, 9), background="#cbd5e1", foreground=TEXT,
+                        font=(FONT, 11, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", NAVY)], foreground=[("selected", "white")])
+        style.configure("Treeview", font=(FONT, 11), rowheight=30, background="white",
+                        fieldbackground="white", foreground=TEXT)
+        style.configure("Treeview.Heading", font=(FONT, 10, "bold"), background=NAVY, foreground="white")
+        style.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", "white")])
 
         self.build_header(root, cfg)
         tabs = ttk.Notebook(root)
@@ -170,16 +181,27 @@ class App:
     def button(self, parent, text, command, color="white", fg="#222", **kw):
         return tk.Button(parent, text=text, command=command, bg=color, fg=fg, relief="flat", bd=0,
                          activebackground=color, activeforeground=fg, disabledforeground="#aaa",
-                         highlightthickness=1, highlightbackground="#c5cad3", cursor="hand2",
+                         highlightthickness=1, highlightbackground=BORDER, cursor="hand2",
                          **{"padx": 10, "pady": 4, **kw})
 
     def build_header(self, root, cfg):
-        """프리셋, 실행 버튼, 상태. 어느 탭에서든 보인다."""
-        pre = tk.Frame(root, bg=BG)
-        pre.pack(fill="x", padx=10, pady=(8, 6))
-        tk.Label(pre, text="프리셋", bg=BG).pack(side="left")
+        """프리셋, 실행 버튼, 배속, 상태. 어느 탭에서든 보인다."""
+        head = tk.Frame(root, bg=NAVY, padx=12, pady=10)
+        head.pack(fill="x")
+        tk.Label(head, text="휴대폰 자동화", bg=NAVY, fg="white",
+                 font=(FONT, 16, "bold")).pack(side="left")
+        tk.Label(head, text="반복 작업 매크로", bg=NAVY, fg="#cbd5e1",
+                 font=(FONT, 10)).pack(side="left", padx=(8, 0), pady=(6, 0))
+        self.device_label = tk.Label(head, text="기기 미확인", bg=EMERALD, fg="white",
+                                     font=(FONT, 9, "bold"), padx=8, pady=3)
+        self.device_label.pack(side="right")
+
+        pre = tk.Frame(root, bg=CARD, padx=10, pady=8,
+                       highlightthickness=1, highlightbackground=BORDER)
+        pre.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(pre, text="프리셋", bg=CARD, font=(FONT, 10, "bold")).pack(side="left")
         self.preset = tk.StringVar(value=cfg.get("preset", ""))
-        self.preset_box = ttk.Combobox(pre, textvariable=self.preset, width=14,
+        self.preset_box = ttk.Combobox(pre, textvariable=self.preset, width=16,
                                        postcommand=self.safe(self.list_presets))
         self.preset_box.pack(side="left", padx=6)
         self.load_btn = self.button(pre, "불러오기", self.safe(self.load_preset))
@@ -187,19 +209,67 @@ class App:
         self.button(pre, "저장", self.safe(self.save_preset)).pack(side="left", padx=4)
         self.new_btn = self.button(pre, "새로", self.safe(self.new_preset))
         self.new_btn.pack(side="left")
-        self.button(pre, "삭제", self.safe(self.delete_preset)).pack(side="left", padx=4)
+        self.button(pre, "삭제", self.safe(self.delete_preset), fg=DANGER).pack(side="left", padx=4)
 
         bar = tk.Frame(root, bg=BG)
         bar.pack(fill="x", padx=10)
-        big = {"width": 9, "pady": 10, "font": (FONT, 14, "bold")}
-        self.start_btn = self.button(bar, "▶ 시작  F5", self.safe(self.start), "#2e8b57", "white", **big)
+        big = {"width": 10, "pady": 11, "font": (FONT, 14, "bold")}
+        self.start_btn = self.button(bar, "▶ 시작  F5", self.safe(self.start), EMERALD, "white", **big)
         self.start_btn.pack(side="left")
-        self.button(bar, "■ 정지  Esc", self.stop.set, "#c0392b", "white", **big).pack(side="left")
+        self.button(bar, "■ 정지  Esc", self.stop.set, DANGER, "white", **big).pack(side="left", padx=(6, 0))
         self.test_btn = self.button(bar, "선택부터\n테스트", self.safe(self.test), pady=7)
         self.test_btn.pack(side="left", padx=8, fill="y")
+        self.button(bar, "기기\n확인", self.safe(self.check_device), pady=7).pack(side="left", fill="y")
         self.button(bar, "화면\n띄우기", self.safe(self.mirror), pady=7).pack(side="right", fill="y")
-        self.status = tk.Label(root, text="대기 중", anchor="w", bg="#2b3240", fg="white", padx=10, pady=6)
-        self.status.pack(fill="x", padx=10, pady=6)
+
+        speed_bar = tk.Frame(root, bg=CARD, padx=10, pady=7,
+                             highlightthickness=1, highlightbackground=BORDER)
+        speed_bar.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Label(speed_bar, text="배속", bg=CARD, font=(FONT, 11, "bold")).pack(side="left")
+        tk.Label(speed_bar, text="대기시간만 줄입니다. 스와이프는 최소 250ms 유지",
+                 bg=CARD, fg=SUB, font=(FONT, 9)).pack(side="right")
+        self.speed_buttons = {}
+        for value in ("1", "2", "3", "4"):
+            btn = self.button(speed_bar, f"x{value}",
+                              self.safe(lambda v=value: self.set_speed(v)),
+                              width=5, pady=5, font=(FONT, 11, "bold"))
+            btn.pack(side="left", padx=(6, 0))
+            self.speed_buttons[value] = btn
+        self.refresh_speed_buttons()
+
+        self.status = tk.Label(root, text="대기 중", anchor="w", bg=NAVY, fg="white",
+                               font=(FONT, 11, "bold"), padx=12, pady=8)
+        self.status.pack(fill="x", padx=10, pady=8)
+
+    def set_speed(self, value):
+        self.vars["speed"].set(value)
+        self.refresh_speed_buttons()
+        self.save()
+        self.status.config(text=f"배속 x{value} 적용 (대기시간 {value}분의 1)")
+
+    def refresh_speed_buttons(self):
+        current = self.vars["speed"].get() if "speed" in self.vars else "1"
+        for value, btn in getattr(self, "speed_buttons", {}).items():
+            if value == current:
+                btn.config(bg=ACCENT, fg="white", activebackground=ACCENT, activeforeground="white")
+            else:
+                btn.config(bg="white", fg=TEXT, activebackground="white", activeforeground=TEXT)
+
+    def speed_factor(self):
+        if getattr(self, "_speed", None):
+            return self._speed
+        try:
+            return max(1.0, min(4.0, float(self.vars["speed"].get())))
+        except (ValueError, KeyError):
+            return 1.0
+
+    def check_device(self):
+        state = adb("get-state").decode(errors="replace").strip()
+        size = adb("shell", "wm", "size").decode(errors="replace").strip().splitlines()
+        model = adb("shell", "getprop", "ro.product.model").decode(errors="replace").strip()
+        text = f"{model or '기기'} · {size[-1].replace('Physical size: ', '') if size else ''}"
+        self.device_label.config(text=text, bg=EMERALD if state == "device" else DANGER)
+        self.status.config(text=f"기기 연결 확인: {text} ({state})")
 
     def build_memo(self, page, cfg):
         head = tk.Frame(page, bg=BG)
@@ -210,11 +280,11 @@ class App:
         self.count_label = tk.Label(head, bg=BG, font=(FONT, 10, "bold"))
         self.count_label.pack(side="right")
         tk.Label(page, text="한 줄에 '아이디,비밀번호'  ·  체크한 줄만 실행  ·  빨간 줄은 실패",
-                 bg=BG, fg="#666", anchor="w").pack(fill="x", pady=(6, 2))
+                 bg=BG, fg=SUB, anchor="w", font=(FONT, 10)).pack(fill="x", pady=(6, 2))
         tk.Checkbutton(page, text="완료한 줄은 체크 해제", variable=self.auto_off, bg=BG,
                        activebackground=BG).pack(side="bottom", anchor="w")
 
-        body = tk.Frame(page, bg="white", highlightthickness=1, highlightbackground="#c5cad3")
+        body = tk.Frame(page, bg="white", highlightthickness=1, highlightbackground=BORDER)
         body.pack(fill="both", expand=True)
         self.gutter = tk.Canvas(body, width=28, bg="#f7f8fa", highlightthickness=0, cursor="hand2")
         self.gutter.pack(side="left", fill="y")
@@ -227,9 +297,9 @@ class App:
         self.memo.insert("1.0", cfg.get("memo", ""))
         self.memo.edit_reset()  # Ctrl+Z로 메모 전체가 지워지지 않게
         self.memo.edit_modified(False)
-        self.memo.tag_config("off", foreground="#999")
-        self.memo.tag_config("fail", background="#ffd9d6", foreground="#a11")
-        self.memo.tag_config("cur", background="#3874d8", foreground="white")
+        self.memo.tag_config("off", foreground="#94a3b8")
+        self.memo.tag_config("fail", background="#fecaca", foreground="#991b1b")
+        self.memo.tag_config("cur", background=ACCENT, foreground="white")
         # 이전 버전의 '다음에 쓸 줄' 앞은 이미 쓴 줄이므로 해제 상태로 옮긴다
         for n in cfg["off"] if "off" in cfg else range(1, int(cfg.get("line", 1))):
             self.set_checked(n, False)
@@ -258,38 +328,161 @@ class App:
             self.gutter.bind(event, wheel)
 
     def build_steps(self, page):
-        add = tk.LabelFrame(page, text=" 단계 추가 ", bg=BG, padx=6, pady=6)
+        add = tk.LabelFrame(page, text=" 단계 추가 (선택한 단계 위에 삽입, 없으면 맨 끝) ",
+                            bg=BG, fg=TEXT, font=(FONT, 10, "bold"), padx=6, pady=6)
         add.pack(fill="x")
         kinds = (("tap", "클릭"), ("id", "아이디 칸"), ("pw", "비번 칸"), ("swipe", "스와이프"),
                  ("check", "화면 확인"), ("sleep", "긴 대기"), ("loop", "▼ 반복 시작"), ("end", "▲ 반복 끝"))
         for i, (kind, label) in enumerate(kinds):
-            color = "#fff3c4" if kind == "check" else "white"
-            self.button(add, label, self.safe(lambda k=kind: self.add(k)), color).grid(
+            self.button(add, label, self.safe(lambda k=kind: self.add(k)),
+                        KIND_COLORS[kind], "white", pady=7,
+                        font=(FONT, 10, "bold")).grid(
                 row=i // 4, column=i % 4, sticky="ew", padx=2, pady=2)
             add.columnconfigure(i % 4, weight=1, uniform="add")
-        tk.Checkbutton(page, text="좌표를 찍으면 폰에서도 바로 실행", variable=self.live, bg=BG,
-                       activebackground=BG).pack(anchor="w", pady=4)
+        tk.Checkbutton(page, text="좌표를 찍으면 폰에서도 바로 실행 (다음 화면으로 넘김)",
+                       variable=self.live, bg=BG, fg=TEXT, activebackground=BG,
+                       font=(FONT, 10)).pack(anchor="w", pady=5)
+
+        detail = tk.LabelFrame(page, text=" 선택한 단계 편집 ", bg=CARD, fg=TEXT,
+                               font=(FONT, 10, "bold"), padx=8, pady=6,
+                               highlightthickness=1, highlightbackground=BORDER)
+        detail.pack(side="bottom", fill="x", pady=(6, 0))
+        self.detail_vars = {}
+        fields = (("x1", "x1"), ("y1", "y1"), ("x2", "x2"), ("y2", "y2"),
+                  ("ms", "스와이프 ms"), ("repeat", "횟수"))
+        for i, (key, label) in enumerate(fields):
+            tk.Label(detail, text=label, bg=CARD, fg=SUB, font=(FONT, 9)).grid(
+                row=0, column=i * 2, padx=(4, 2))
+            var = tk.StringVar()
+            self.detail_vars[key] = var
+            ttk.Entry(detail, textvariable=var, width=7).grid(row=0, column=i * 2 + 1)
+        self.button(detail, "적용", self.safe(self.apply_detail), ACCENT, "white",
+                    font=(FONT, 10, "bold")).grid(row=0, column=12, padx=(8, 0))
+        tk.Label(detail, text="클릭/입력/확인: x1,y1만 사용 · 스와이프: x1,y1→x2,y2, 시간과 횟수",
+                 bg=CARD, fg=SUB, font=(FONT, 9)).grid(row=1, column=0, columnspan=13, sticky="w", pady=(5, 0))
 
         edit = tk.Frame(page, bg=BG)
         edit.pack(side="bottom", fill="x", pady=(6, 0))
         for text, command in (("▲ 위로", lambda: self.move(-1)), ("▼ 아래로", lambda: self.move(1)),
-                              ("선택 삭제", self.delete),
-                              ("선택 해제", lambda: self.box.selection_clear(0, "end"))):
+                              ("복제", self.duplicate), ("선택만 1회 실행", self.test_selected_once),
+                              ("선택 삭제", self.delete)):
             self.button(edit, text, self.safe(command)).pack(side="left", padx=(0, 4))
-        self.button(edit, "전부 지우기", self.safe(self.clear), fg="#c0392b").pack(side="right")
+        self.button(edit, "전부 지우기", self.safe(self.clear), fg=DANGER).pack(side="right")
 
-        self.box = tk.Listbox(page, height=5, exportselection=False, selectmode="extended", bd=0,
-                              font=(FONT, 11), highlightthickness=1, highlightbackground="#c5cad3",
-                              selectbackground="#3874d8", activestyle="none")
-        self.box.pack(fill="both", expand=True)
+        body = tk.Frame(page, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        body.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(body)
+        scroll.pack(side="right", fill="y")
+        self.box = ttk.Treeview(body, columns=("no", "kind", "detail"), show="headings",
+                                selectmode="extended", yscrollcommand=scroll.set)
+        scroll.config(command=self.box.yview)
+        self.box.heading("no", text="번호")
+        self.box.heading("kind", text="종류")
+        self.box.heading("detail", text="좌표 / 설정")
+        self.box.column("no", width=52, anchor="center", stretch=False)
+        self.box.column("kind", width=150, stretch=False)
+        self.box.column("detail", width=300)
+        for kind, color in KIND_COLORS.items():
+            self.box.tag_configure(kind, foreground=color)
+        self.box.tag_configure("alt", background="#f1f5f9")
+        self.box.pack(side="left", fill="both", expand=True)
+        self.box.bind("<<TreeviewSelect>>", lambda e: self.load_detail())
         self.refresh()
+
+    def selected_indices(self):
+        return sorted(int(iid) for iid in self.box.selection())
+
+    def select_indices(self, indices):
+        self.box.selection_set([str(i) for i in indices])
+        if indices:
+            self.box.see(str(indices[-1]))
+
+    def step_detail(self, step):
+        kind, at = step[0], step[1:]
+        if kind == "swipe" and len(at) >= 4:
+            ms = at[4] if len(at) > 4 else 500
+            repeat = at[5] if len(at) > 5 else 1
+            return f"({at[0]},{at[1]}) → ({at[2]},{at[3]}) · {ms}ms · {repeat}회"
+        if kind in ("tap", "id", "pw", "check") and len(at) >= 2:
+            return f"({at[0]}, {at[1]})"
+        if kind == "sleep":
+            return "설정의 긴 대기 시간"
+        if kind == "loop":
+            return "아래 단계들을 반복 횟수만큼"
+        return ""
+
+    def load_detail(self):
+        picked = self.selected_indices()
+        values = {"x1": "", "y1": "", "x2": "", "y2": "", "ms": "", "repeat": ""}
+        if len(picked) == 1:
+            step = self.steps[picked[0]]
+            at = step[1:]
+            if step[0] in ("tap", "id", "pw", "check") and len(at) >= 2:
+                values["x1"], values["y1"] = str(at[0]), str(at[1])
+            elif step[0] == "swipe" and len(at) >= 4:
+                values.update(x1=str(at[0]), y1=str(at[1]), x2=str(at[2]), y2=str(at[3]),
+                              ms=str(at[4] if len(at) > 4 else 500),
+                              repeat=str(at[5] if len(at) > 5 else 1))
+        for key, var in self.detail_vars.items():
+            var.set(values[key])
+
+    def apply_detail(self):
+        picked = self.selected_indices()
+        if len(picked) != 1:
+            raise ValueError("편집할 단계를 하나만 선택하세요.")
+        i = picked[0]
+        step = list(self.steps[i])
+        kind = step[0]
+        def num(key):
+            return int(self.detail_vars[key].get())
+        if kind in ("tap", "id", "pw", "check"):
+            step[1], step[2] = num("x1"), num("y1")
+        elif kind == "swipe":
+            ms, repeat = num("ms"), num("repeat")
+            if ms < 100 or repeat < 1:
+                raise ValueError("스와이프 시간은 100ms 이상, 횟수는 1 이상이어야 합니다.")
+            step = ["swipe", num("x1"), num("y1"), num("x2"), num("y2"), ms, repeat]
+        else:
+            raise ValueError("이 단계는 편집할 좌표가 없습니다.")
+        self.steps[i] = step
+        self.changed()
+        self.select_indices([i])
+        self.status.config(text=f"{i + 1}번 단계를 수정했습니다")
+
+    def duplicate(self):
+        picked = self.selected_indices()
+        if not picked:
+            raise ValueError("복제할 단계를 선택하세요.")
+        for offset, i in enumerate(picked):
+            self.steps.insert(i + 1 + offset, list(self.steps[i]))
+        self.changed()
+        self.select_indices([i + 1 + offset for offset, i in enumerate(picked)])
+
+    def test_selected_once(self):
+        picked = self.selected_indices()
+        if not picked:
+            raise ValueError("실행할 단계를 선택하세요.")
+        chosen = [(i + 1, self.steps[i]) for i in picked if self.steps[i][0] not in ("loop", "end")]
+        if not chosen:
+            raise ValueError("실행할 동작을 선택하세요.")
+        v = {key: var.get() for key, var in self.vars.items()}
+        user = pw = ""
+        if any(step[0] in ("id", "pw") for _, step in chosen):
+            n, line = next(self.checked_lines(), (0, ""))
+            if not n:
+                raise ValueError("체크한 줄이 없습니다.")
+            user, pw = split_line(line, v["common"])
+        self.limit = float(v["limit"])
+        self.launch_worker(self.run_repeat,
+                           (chosen, user, pw, float(v["gap"]), float(v["wait"]),
+                            float(v["load"]), float(v["typing"]), int(v["size"]), True))
 
     def build_settings(self, page):
         groups = (("앱", (("pkg", "앱 패키지명"), ("common", "공통 비밀번호"))),
                   ("대기 시간 (초)", (("wait", "클릭 후"), ("gap", "스와이프 후"), ("load", "긴 대기"),
                                    ("limit", "화면 확인 제한시간"))),
                   ("입력 · 반복", (("typing", "입력 간격(초)"), ("size", "한 번에 입력할 글자 수"),
-                                ("count", "반복 횟수"))))
+                                ("count", "반복 횟수"), ("swipe_ms", "스와이프 기본 시간(ms)"))))
         for title, fields in groups:
             frame = tk.LabelFrame(page, text=f" {title} ", bg=BG, padx=10, pady=6)
             frame.pack(fill="x", pady=(0, 8))
@@ -342,6 +535,7 @@ class App:
         self.steps = []
         self.preset.set("")
         self.changed()
+        self.refresh_speed_buttons()
         self.status.config(text="새 프리셋: 설정 후 이름을 입력하고 저장하세요")
 
     def save_preset(self):
@@ -372,6 +566,7 @@ class App:
         self.steps = [list(step) for step in data.get("steps", [])]
         self.preset.set(name)
         self.changed()
+        self.refresh_speed_buttons()
         self.status.config(text=f"'{name}' 프리셋을 불러왔습니다")
 
     def delete_preset(self):
@@ -392,10 +587,18 @@ class App:
         self.root.destroy()
 
     def refresh(self):
-        self.box.delete(0, "end")
-        for i, step in enumerate(self.steps, 1):
-            at = step[1:3] if step[0] == "check" else step[1:]  # 저장한 색 값은 감춘다
-            self.box.insert("end", f" {i}.  {NAMES[step[0]]}   {tuple(at) if at else ''}")
+        self.box.delete(*self.box.get_children())
+        in_loop = False
+        for i, step in enumerate(self.steps):
+            kind = step[0]
+            if kind == "end":
+                in_loop = False
+            indent = "    " if in_loop else ""
+            tags = (kind, "alt") if i % 2 else (kind,)
+            self.box.insert("", "end", iid=str(i), tags=tags,
+                            values=(i + 1, indent + NAMES[kind], self.step_detail(step)))
+            if kind == "loop":
+                in_loop = True
 
     def changed(self):
         self.refresh()
@@ -403,15 +606,14 @@ class App:
 
     def insert(self, step):
         """선택한 단계가 있으면 그 위에, 없으면 맨 끝에 넣는다. 선택은 유지한다."""
-        picked = self.box.curselection()
+        picked = self.selected_indices()
         at = picked[0] if picked else len(self.steps)
         self.steps.insert(at, step)
         self.changed()
         if picked:
-            self.box.selection_set(at + 1)
-            self.box.see(at + 1)
-        else:
-            self.box.see("end")
+            self.select_indices([at + 1])
+        elif self.steps:
+            self.box.see(str(len(self.steps) - 1))
 
     def record(self, step):
         """목록에 넣고, 켜져 있으면 폰에서도 한 번 실행해 다음 화면으로 넘긴다."""
@@ -419,29 +621,26 @@ class App:
         if self.live.get() and step[0] != "check":
             kind, *at = step
             if kind == "swipe":
-                adb("shell", "input", "swipe", *map(str, at), "300")
+                ms = at[4] if len(at) > 4 else 500
+                adb("shell", "input", "swipe", *map(str, at[:4]), str(ms))
             else:
                 adb("shell", "input", "swipe", *map(str, at), *map(str, at), "100")
 
     def delete(self):
-        for i in reversed(self.box.curselection() or (len(self.steps) - 1,)):
+        for i in reversed(self.selected_indices() or (len(self.steps) - 1,)):
             if 0 <= i < len(self.steps):
                 del self.steps[i]
         self.changed()
 
     def move(self, d):
         """선택한 단계들을 한 칸 위(-1)나 아래(1)로 옮긴다. 선택은 따라간다."""
-        picked = list(self.box.curselection())
+        picked = self.selected_indices()
         if not picked or picked[0] + d < 0 or picked[-1] + d >= len(self.steps):
             return
-        top = self.box.yview()[0]
         for i in picked if d < 0 else reversed(picked):
             self.steps[i], self.steps[i + d] = self.steps[i + d], self.steps[i]
         self.changed()
-        self.box.yview_moveto(top)
-        for i in picked:
-            self.box.selection_set(i + d)
-        self.box.see(picked[0 if d < 0 else -1] + d)
+        self.select_indices([i + d for i in picked])
 
     def clear(self):
         if messagebox.askyesno("확인", "순서를 전부 지울까요?"):
@@ -454,7 +653,8 @@ class App:
         elif kind == "swipe":
             def start(a):
                 self.pick("스와이프 끝점(위쪽)을 클릭하세요",
-                          lambda b: self.record(["swipe", *a, *b]))
+                          lambda b: self.record(["swipe", *a, *b,
+                                                 int(float(self.vars["swipe_ms"].get())), 1]))
             self.pick("스와이프 시작점(아래쪽)을 클릭하세요", start)
         elif kind == "check":
             def chosen(p):
@@ -571,7 +771,7 @@ class App:
             y = info[1] + info[3] // 2
             self.gutter.create_rectangle(6, y - 7, 20, y + 7, fill="white", outline="#555")
             if self.checked(n):
-                self.gutter.create_line(8, y, 12, y + 4, 18, y - 4, width=2, fill="#1a5fd0")
+                self.gutter.create_line(8, y, 12, y + 4, 18, y - 4, width=2, fill=ACCENT)
 
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
@@ -596,7 +796,7 @@ class App:
 
     def test(self):
         """1개 선택: 거기서부터 끝까지 한 번. 여러 개 선택: 선택한 것만 정지할 때까지 반복."""
-        picked = self.box.curselection()
+        picked = self.selected_indices()
         if not picked:
             raise ValueError("시작할 단계를 목록에서 선택하세요.")
         self.start(testing=True)
@@ -605,7 +805,7 @@ class App:
         """시작은 선택과 무관하게 처음부터, 체크한 줄만 실행한다."""
         if self.worker and self.worker.is_alive():
             return
-        picked = self.box.curselection() if testing else ()
+        picked = self.selected_indices() if testing else ()
         first_step = picked[0] + 1 if picked else 1
         v = {key: var.get() for key, var in self.vars.items()}
         count = int(v["count"])
@@ -616,6 +816,8 @@ class App:
         if not self.steps:
             raise ValueError("클릭 순서를 먼저 추가하세요.")
         typing, size = float(v["typing"]), int(v["size"])
+        if float(v["swipe_ms"]) < 100:
+            raise ValueError("스와이프 기본 시간은 100ms 이상이어야 합니다.")
         if typing < 0 or size < 1:
             raise ValueError("입력 간격은 0 이상, 글자 수는 1 이상이어야 합니다.")
         repeat = len(picked) > 1
@@ -659,6 +861,7 @@ class App:
 
     def launch_worker(self, target, args):
         adb("get-state")  # 연결 확인
+        self._speed = self.speed_factor()
         self.save()
         self.stop.clear()
         self.memo.config(state="disabled")
@@ -678,9 +881,17 @@ class App:
             self.pause(load)
         elif kind == "check":
             self.wait_screen(*at)
-        else:
-            self.pause(0)
-            adb("shell", "input", "swipe", *map(str, at), "300")
+        else:  # swipe: at = [x1, y1, x2, y2, 시간ms?, 횟수?]
+            ms = int(at[4]) if len(at) > 4 else 500
+            repeat = int(at[5]) if len(at) > 5 else 1
+            # 배속을 올려도 스와이프 자체는 250ms 아래로 줄이지 않는다.
+            # 너무 빠르면 플링(관성)이 커져 멈추는 위치가 매번 달라진다.
+            effective_ms = max(250, int(ms / self.speed_factor()))
+            for r in range(repeat):
+                self.pause(0)
+                adb("shell", "input", "swipe", *map(str, at[:4]), str(effective_ms))
+                if r + 1 < repeat:
+                    self.pause(gap)
             self.pause(gap)
 
     def wait_screen(self, x, y, colors):
@@ -692,9 +903,9 @@ class App:
                 return
             if time.monotonic() >= end:
                 raise ScreenTimeout
-            self.pause(0.2)
+            self.pause(max(0.1, 0.2 / self.speed_factor()), scaled=False)
 
-    def run_repeat(self, chosen, user, pw, gap, wait, load, typing, size):
+    def run_repeat(self, chosen, user, pw, gap, wait, load, typing, size, once=False):
         """선택한 단계만 정지를 누를 때까지 반복한다. 다음 줄로 넘기지 않는다."""
         result, r = "정지됨", 0
         try:
@@ -705,6 +916,9 @@ class App:
                     text = f"선택 반복 {r}회차 - {i}번 {NAMES[kind]}"
                     self.ui(lambda text=text: self.status.config(text=text))
                     self.do(kind, at, user, pw, gap, wait, load, typing, size)
+                if once:
+                    result = "선택 단계 1회 실행 완료"
+                    break
         except InterruptedError:
             pass
         except ScreenTimeout:
@@ -720,25 +934,29 @@ class App:
         self.highlight(n)
         self.status.config(text=message)
 
-    def pause(self, sec):
+    def pause(self, sec, scaled=True):
+        if scaled and sec > 0:
+            sec = sec / self.speed_factor()
         if self.stop.wait(sec):
             raise InterruptedError
 
     def tap(self, p, wait):
         self.pause(0)
-        adb("shell", "input", "swipe", *map(str, p), *map(str, p), "100")
+        hold = max(50, int(100 / self.speed_factor()))
+        adb("shell", "input", "swipe", *map(str, p), *map(str, p), str(hold))
         self.pause(wait)
 
     def launch(self, pkg, wait):
         if pkg:
             adb("shell", "monkey", "-p", quote(pkg), "-c", "android.intent.category.LAUNCHER", "1")
-            self.pause(wait + 2)
+            # 앱 로딩 시간은 배속으로 다 줄이지 않는다
+            self.pause(wait / self.speed_factor() + 1.0, scaled=False)
 
     def type_into(self, p, text, wait, typing, size):
         self.tap(p, wait)
         adb("shell", "input", "keyevent", "123")  # 커서를 끝으로
         adb("shell", "input", "keyevent", *["67"] * 60)  # 남아 있는 글자 지우기
-        self.pause(0.5)  # 지우기가 끝난 뒤에 입력
+        self.pause(max(0.15, 0.5 / self.speed_factor()), scaled=False)  # 지우기가 끝난 뒤에 입력
         for k in range(0, len(text), size):  # 여러 글자를 한 번에 보내면 빠질 수 있다
             for part in chunks(text[k:k + size]):
                 adb("shell", "input", "text", quote(part))
@@ -754,6 +972,13 @@ class App:
 
     def fail(self, n):
         self.set_failed(n, True)
+        try:
+            path = os.path.join(HERE, f"fail_line{n}_{time.strftime('%H%M%S')}.png")
+            with open(path, "wb") as f:
+                f.write(adb("exec-out", "screencap", "-p"))
+            self.status.config(text=f"{n}번째 줄 실패 화면 저장: {os.path.basename(path)}")
+        except Exception:
+            pass
         self.save()
 
     def run(self, jobs, count, gap, wait, load, pkg, relaunch, steps, first_step, typing, size, testing):
