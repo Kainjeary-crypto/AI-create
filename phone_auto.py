@@ -129,7 +129,7 @@ class App:
     def __init__(self, root):
         self.root, self.stop = root, threading.Event()
         self.worker = None
-        root.title("휴대폰 자동화 v2")
+        root.title("휴대폰 자동화 v7")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"660x{sh - 100}+{max(sw - 670, 0)}+0")
         root.minsize(620, 640)
@@ -148,6 +148,8 @@ class App:
         self.relaunch = tk.BooleanVar(value=cfg.get("relaunch", False))
         self.live = tk.BooleanVar(value=cfg.get("live", True))
         self.auto_off = tk.BooleanVar(value=cfg.get("auto_off", True))
+        self.show_marks = tk.BooleanVar(value=cfg.get("show_marks", True))
+        self.show_labels = tk.BooleanVar(value=cfg.get("show_labels", True))
 
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -226,7 +228,7 @@ class App:
                              highlightthickness=1, highlightbackground=BORDER)
         speed_bar.pack(fill="x", padx=10, pady=(8, 0))
         tk.Label(speed_bar, text="배속", bg=CARD, font=(FONT, 11, "bold")).pack(side="left")
-        tk.Label(speed_bar, text="대기시간만 줄입니다. 스와이프는 최소 250ms 유지",
+        tk.Label(speed_bar, text="클릭·스와이프·입력·대기 전부 배속",
                  bg=CARD, fg=SUB, font=(FONT, 9)).pack(side="right")
         self.speed_buttons = {}
         for value in ("1", "2", "3", "4"):
@@ -245,7 +247,14 @@ class App:
         self.vars["speed"].set(value)
         self.refresh_speed_buttons()
         self.save()
-        self.status.config(text=f"배속 x{value} 적용 (대기시간 {value}분의 1)")
+        speed = float(value)
+        try:
+            swipe_ms = int(float(self.vars["swipe_ms"].get()))
+        except ValueError:
+            swipe_ms = 500
+        self.status.config(
+            text=f"배속 x{value} 적용: 클릭 {max(10, int(100 / speed))}ms · "
+                 f"스와이프 {swipe_ms}→{max(50, int(swipe_ms / speed))}ms · 모든 대기 {value}분의 1")
 
     def refresh_speed_buttons(self):
         current = self.vars["speed"].get() if "speed" in self.vars else "1"
@@ -255,13 +264,19 @@ class App:
             else:
                 btn.config(bg="white", fg=TEXT, activebackground="white", activeforeground=TEXT)
 
-    def speed_factor(self):
-        if getattr(self, "_speed", None):
-            return self._speed
+    def _parse_speed(self):
+        """지금 화면에서 고른 배속. 실행을 시작할 때마다 새로 읽는다."""
         try:
             return max(1.0, min(4.0, float(self.vars["speed"].get())))
         except (ValueError, KeyError):
             return 1.0
+
+    def speed_factor(self):
+        # 실행 중에는 시작할 때 고정한 배속을 쓰고, 끝나면 _speed를 비워
+        # 다음 실행에서 새로 고른 배속이 적용되게 한다.
+        if getattr(self, "_speed", None):
+            return self._speed
+        return self._parse_speed()
 
     def check_device(self):
         state = adb("get-state").decode(errors="replace").strip()
@@ -341,7 +356,15 @@ class App:
             add.columnconfigure(i % 4, weight=1, uniform="add")
         tk.Checkbutton(page, text="좌표를 찍으면 폰에서도 바로 실행 (다음 화면으로 넘김)",
                        variable=self.live, bg=BG, fg=TEXT, activebackground=BG,
-                       font=(FONT, 10)).pack(anchor="w", pady=5)
+                       font=(FONT, 10)).pack(anchor="w", pady=(5, 2))
+        marks_row = tk.Frame(page, bg=BG)
+        marks_row.pack(fill="x", pady=(0, 5))
+        self.button(marks_row, "◎ 지점 한눈에 보기 (현재 화면에 번호 표시)",
+                    self.safe(self.view_marks), ACCENT, "white", pady=7,
+                    font=(FONT, 10, "bold")).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        tk.Checkbutton(marks_row, text="기존 지점 표시", variable=self.show_marks,
+                       bg=BG, fg=TEXT, activebackground=BG,
+                       font=(FONT, 10)).pack(side="right")
 
         detail = tk.LabelFrame(page, text=" 선택한 단계 편집 ", bg=CARD, fg=TEXT,
                                font=(FONT, 10, "bold"), padx=8, pady=6,
@@ -514,7 +537,9 @@ class App:
 
     def save(self):
         data = {k: v.get() for k, v in self.vars.items()}
-        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(), memo=self.memo.get("1.0", "end-1c"),
+        data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(),
+                    show_marks=self.show_marks.get(), show_labels=self.show_labels.get(),
+                    memo=self.memo.get("1.0", "end-1c"),
                     off=[n for n in range(1, self.line_count() + 1) if not self.checked(n)],
                     auto_off=self.auto_off.get(),
                     fail=[n for n in range(1, self.line_count() + 1) if self.failed(n)], preset=self.preset.get())
@@ -626,12 +651,16 @@ class App:
         """목록에 넣고, 켜져 있으면 폰에서도 한 번 실행해 다음 화면으로 넘긴다."""
         self.insert(step)
         if self.live.get() and step[0] != "check":
+            # 찍으면서 바로 실행할 때도 같은 배속으로 움직인다
             kind, *at = step
+            speed = self._parse_speed()
             if kind == "swipe":
                 ms = at[4] if len(at) > 4 else 500
-                adb("shell", "input", "swipe", *map(str, at[:4]), str(ms))
+                adb("shell", "input", "swipe", *map(str, at[:4]),
+                    str(max(50, int(ms / speed))))
             else:
-                adb("shell", "input", "swipe", *map(str, at), *map(str, at), "100")
+                adb("shell", "input", "swipe", *map(str, at), *map(str, at),
+                    str(max(10, int(100 / speed))))
 
     def delete(self):
         for i in reversed(self.selected_indices() or (len(self.steps) - 1,)):
@@ -678,81 +707,265 @@ class App:
         img = tk.PhotoImage(data=adb("exec-out", "screencap", "-p"))
         return img
 
-    def pick(self, title, then):
-        img = self.shot = self.screenshot()
-        k = max(1, -(-img.height() // (self.root.winfo_screenheight() - 120)))
+    def _draw_marks(self, canvas, k, w, h):
+        """이미 만든 단계들을 화면 위에 번호로 표시한다. 클릭 판정용 위치 목록을 돌려준다."""
+        hits = []
+        selected = set(self.selected_indices()) if hasattr(self, "box") else set()
+        short = {"tap": "클릭", "id": "아이디", "pw": "비번", "check": "화면확인"}
+
+        def label(x, y, text, anchor="w"):
+            y = min(max(y, 12), h - 12)
+            tid = canvas.create_text(x, y, text=text, anchor=anchor, fill="white",
+                                     font=(FONT, 9, "bold"), tags="marks")
+            box = canvas.bbox(tid)
+            if box:
+                rid = canvas.create_rectangle(box[0] - 4, box[1] - 2, box[2] + 4, box[3] + 2,
+                                              fill=NAVY, outline="", tags="marks")
+                canvas.tag_lower(rid, tid)
+
+        def badge(cx, cy, number, color, is_selected):
+            if is_selected:  # 목록에서 선택한 단계는 노란 테두리로 크게
+                canvas.create_oval(cx - 19, cy - 19, cx + 19, cy + 19,
+                                   outline="#facc15", width=4, tags="marks")
+            canvas.create_oval(cx - 13, cy - 13, cx + 13, cy + 13,
+                               fill=color, outline="white", width=2, tags="marks")
+            canvas.create_text(cx, cy, text=str(number), fill="white",
+                               font=(FONT, 10, "bold"), tags="marks")
+
+        for i, step in enumerate(self.steps):
+            kind, at = step[0], step[1:]
+            color = KIND_COLORS.get(kind, ACCENT)
+            if kind in short and len(at) >= 2:
+                cx, cy = at[0] / k, at[1] / k
+                badge(cx, cy, i + 1, color, i in selected)
+                hits.append((i, cx, cy))
+                if self.show_labels.get():
+                    text = f"{i + 1}번 {short[kind]} ({at[0]},{at[1]})"
+                    if cx > w - 190:
+                        label(cx - 18, cy, text, anchor="e")
+                    else:
+                        label(cx + 18, cy, text)
+            elif kind == "swipe" and len(at) >= 4:
+                x1, y1, x2, y2 = (v / k for v in at[:4])
+                repeat = at[5] if len(at) > 5 else 1
+                canvas.create_line(x1, y1, x2, y2, fill="white", width=8,
+                                   arrow="last", arrowshape=(18, 22, 8), tags="marks")
+                canvas.create_line(x1, y1, x2, y2, fill=color, width=4,
+                                   arrow="last", arrowshape=(16, 20, 7), tags="marks")
+                canvas.create_oval(x1 - 6, y1 - 6, x1 + 6, y1 + 6,
+                                   fill="white", outline=color, width=3, tags="marks")
+                mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                badge(mx, my, i + 1, color, i in selected)
+                hits += [(i, mx, my), (i, x1, y1), (i, x2, y2)]
+                if self.show_labels.get():
+                    text = f"{i + 1}번 스와이프 {repeat}회 ({at[0]},{at[1]})→({at[2]},{at[3]})"
+                    ly = my - 26 if my > 44 else my + 26
+                    if mx < 130:
+                        label(mx + 18, ly, text)
+                    elif mx > w - 130:
+                        label(mx - 18, ly, text, anchor="e")
+                    else:
+                        label(mx, ly, text, anchor="center")
+        return hits
+
+    def _screen_window(self, title, img=None):
+        """폰 화면 + 실시간 좌표 + 기존 지점 표시 창을 만든다."""
+        img = self.shot = img or self.screenshot()
+        k = max(1, -(-img.height() // max(200, self.root.winfo_screenheight() - 170)))
         small = img.subsample(k)
+        w, h = small.width(), small.height()
         win = tk.Toplevel(self.root)
         win.title(title)
         win.geometry("+0+0")
-        label = tk.Label(win, image=small, bd=0, cursor="crosshair")
-        label.image = small
-        label.pack()
 
-        def clicked(e):
-            win.destroy()
-            self.safe(lambda: then([e.x * k, e.y * k]))()
-        label.bind("<Button-1>", clicked)
+        bar = tk.Frame(win, bg=NAVY, padx=8, pady=6)
+        bar.pack(fill="x")
+        coord = tk.Label(bar, text="x=—  y=—", bg="white", fg=TEXT,
+                         font=(FONT, 12, "bold"), padx=10, pady=3, width=15)
+        coord.pack(side="left")
+        info = tk.Label(bar, text="", bg=NAVY, fg="white", anchor="w",
+                        font=(FONT, 10, "bold"))
+        info.pack(side="left", padx=8, fill="x", expand=True)
 
-    def pick_swipe(self):
-        """스크린샷 위에서 드래그 제스처 또는 마우스 휠로 스와이프 좌표를 추가한다."""
-        img = self.shot = self.screenshot()
-        k = max(1, -(-img.height() // (self.root.winfo_screenheight() - 120)))
-        small = img.subsample(k)
-        win = tk.Toplevel(self.root)
-        win.title("드래그: 시작→끝 / 휠: 커서 위치에서 스크롤 스와이프 (Esc 취소)")
-        win.geometry("+0+0")
-        canvas = tk.Canvas(win, width=small.width(), height=small.height(),
-                           bd=0, highlightthickness=0, cursor="crosshair")
+        canvas = tk.Canvas(win, width=w, height=h, bd=0,
+                           highlightthickness=0, cursor="crosshair")
         canvas.pack()
         canvas.create_image(0, 0, anchor="nw", image=small)
         canvas.image = small
-        state = {"start": None, "line": None, "wheel": 0, "pos": None, "job": None}
+        vline = canvas.create_line(0, 0, 0, h, fill="#f59e0b", width=1,
+                                   dash=(4, 4), tags="overlay")
+        hline = canvas.create_line(0, 0, w, 0, fill="#f59e0b", width=1,
+                                   dash=(4, 4), tags="overlay")
+
+        hits = []
+
+        def redraw():
+            canvas.delete("marks")
+            hits.clear()
+            if self.show_marks.get():
+                hits.extend(self._draw_marks(canvas, k, w, h))
+            canvas.tag_raise("overlay")
+
+        def toggled():
+            redraw()
+            self.save()
+
+        bar2 = tk.Frame(win, bg=CARD, padx=8, pady=3)
+        bar2.pack(fill="x")
+        tk.Checkbutton(bar2, text="기존 지점 표시", variable=self.show_marks,
+                       command=toggled, bg=CARD, activebackground=CARD,
+                       font=(FONT, 10, "bold")).pack(side="left")
+        tk.Checkbutton(bar2, text="좌표 글자", variable=self.show_labels,
+                       command=toggled, bg=CARD, activebackground=CARD,
+                       font=(FONT, 10, "bold")).pack(side="left", padx=(4, 0))
+        tk.Label(win, text="파랑 클릭 · 보라 아이디/비번 · 초록 스와이프➜ · 주황 화면확인 · 노란 테두리=선택한 단계",
+                 bg=CARD, fg=SUB, font=(FONT, 9), wraplength=w, pady=3).pack(fill="x")
+
+        def clamp(e):
+            return min(max(e.x, 0), w - 1), min(max(e.y, 0), h - 1)
+
+        def motion(e):
+            x, y = clamp(e)
+            coord.config(text=f"x={x * k}  y={y * k}")
+            canvas.coords(vline, x, 0, x, h)
+            canvas.coords(hline, 0, y, w, y)
+            canvas.tag_raise("overlay")
+
+        canvas.bind("<Motion>", motion)
+        win.bind("<Escape>", lambda e: win.destroy())
+        canvas.focus_set()
+        redraw()
+        return {"win": win, "canvas": canvas, "k": k, "w": w, "h": h,
+                "coord": coord, "info": info, "bar2": bar2, "hits": hits,
+                "redraw": redraw, "clamp": clamp}
+
+    def view_marks(self, img=None):
+        """현재 폰 화면 위에 모든 클릭/스와이프 지점을 번호로 한눈에 보여준다."""
+        s = self._screen_window("지점 한눈에 보기 — 번호를 클릭하면 목록에서 선택 (Esc 닫기)", img)
+        win, canvas, info, hits = s["win"], s["canvas"], s["info"], s["hits"]
+        info.config(text="번호 클릭 = 목록에서 선택" if self.steps
+                    else "아직 만든 단계가 없습니다")
+
+        def refresh():
+            new = self.screenshot()
+            win.destroy()
+            self.view_marks(new)
+        self.button(s["bar2"], "화면 새로고침", self.safe(refresh),
+                    pady=2).pack(side="right")
+
+        def clicked(e):
+            x, y = s["clamp"](e)
+            near = [(abs(x - hx) + abs(y - hy), i) for i, hx, hy in hits
+                    if abs(x - hx) <= 26 and abs(y - hy) <= 26]
+            if not near:
+                info.config(text="가까운 번호가 없습니다. 번호 동그라미를 클릭하세요")
+                return
+            i = min(near)[1]
+            self.select_indices([i])
+            text = f"{i + 1}번 {NAMES[self.steps[i][0]]} 선택됨 · {self.step_detail(self.steps[i])}"
+            info.config(text=text)
+            self.status.config(text=text)
+            s["redraw"]()  # 선택한 단계에 노란 테두리
+        canvas.bind("<Button-1>", clicked)
+
+    def pick(self, title, then):
+        s = self._screen_window(title + " (Esc 취소)")
+        s["info"].config(text="클릭하면 그 좌표가 추가됩니다")
+
+        def clicked(e):
+            x, y = s["clamp"](e)
+            s["win"].destroy()
+            self.safe(lambda: then([x * s["k"], y * s["k"]]))()
+        s["canvas"].bind("<Button-1>", clicked)
+
+    def pick_swipe(self):
+        """스크린샷 위에서 드래그 제스처 또는 마우스 휠로 스와이프 좌표를 추가한다."""
+        s = self._screen_window("드래그: 시작→끝 / 휠: 커서 위치에서 스크롤 스와이프 (Esc 취소)")
+        win, canvas, k, info = s["win"], s["canvas"], s["k"], s["info"]
+        info.config(text="드래그 = 시작→끝 · 휠 = 스와이프")
+        state = {"start": None, "line": None, "wheel": 0, "pos": None,
+                 "job": None, "done": False}
+
+        def cleanup():
+            if state["job"]:
+                win.after_cancel(state["job"])
+                state["job"] = None
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                win.unbind_all(event)
 
         def finish(a, b, repeat=1):
+            if state["done"]:
+                return
+            state["done"] = True
+            cleanup()
             win.destroy()
             self.safe(lambda: self.record(
                 ["swipe", a[0] * k, a[1] * k, b[0] * k, b[1] * k,
                  int(float(self.vars["swipe_ms"].get())), repeat]))()
 
         def press(e):
-            state["start"] = (e.x, e.y)
-            state["line"] = canvas.create_line(e.x, e.y, e.x, e.y,
-                                               fill="#f59e0b", width=4, arrow="last")
+            state["start"] = s["clamp"](e)
+            if state["line"]:
+                canvas.delete(state["line"])
+            state["line"] = canvas.create_line(*state["start"], *state["start"],
+                                               fill="#f59e0b", width=4,
+                                               arrow="last", tags="overlay")
 
         def drag(e):
-            if state["line"]:
-                canvas.coords(state["line"], *state["start"], e.x, e.y)
+            if state["line"] and state["start"]:
+                x, y = s["clamp"](e)
+                canvas.coords(state["line"], *state["start"], x, y)
+                sx, sy = state["start"]
+                info.config(text=f"시작 ({sx * k},{sy * k}) → 현재 ({x * k},{y * k})")
 
         def release(e):
-            if state["start"] and (abs(e.x - state["start"][0]) > 10
-                                   or abs(e.y - state["start"][1]) > 10):
-                finish(state["start"], (e.x, e.y))
+            if not state["start"]:
+                return
+            x, y = s["clamp"](e)
+            if abs(x - state["start"][0]) > 10 or abs(y - state["start"][1]) > 10:
+                finish(state["start"], (x, y))
+            else:
+                if state["line"]:
+                    canvas.delete(state["line"])
+                    state["line"] = None
+                state["start"] = None
+                info.config(text="너무 짧습니다. 시작점에서 끝점까지 드래그하세요")
 
         def wheel(e):
-            # 휠 한 칸 = 스와이프 1회, 방향은 휠 방향과 동일하게
-            delta = 1 if e.delta > 0 else -1
-            state["wheel"] += delta
-            state["pos"] = (e.x, e.y)
+            if e.widget is not canvas or state["done"]:
+                return
+            # 휠 한 칸(120) = 스와이프 1회. 방향은 휠과 반대로 (화면 스크롤 방향 기준)
+            steps = int(e.delta / 120) if e.delta else (1 if e.num == 4 else -1)
+            if steps == 0:
+                steps = 1 if e.delta > 0 else -1
+            state["wheel"] += steps
+            x, y = state["pos"] = s["clamp"](e)
+            dist = s["h"] // 3
+            if state["wheel"] > 0:   # 휠 위로 = 위에서 아래로 스와이프
+                a, b = (x, max(y - dist // 2, 0)), (x, min(y + dist // 2, s["h"] - 1))
+            else:                    # 휠 아래로 = 아래에서 위로 스와이프
+                a, b = (x, min(y + dist // 2, s["h"] - 1)), (x, max(y - dist // 2, 0))
+            if state["line"]:
+                canvas.coords(state["line"], *a, *b)
+            else:
+                state["line"] = canvas.create_line(*a, *b, fill="#f59e0b", width=4,
+                                                   arrow="last", tags="overlay")
+            canvas.tag_raise("overlay")
+            info.config(text=f"휠 {abs(state['wheel'])}회 "
+                             f"({a[0] * k},{a[1] * k})→({b[0] * k},{b[1] * k})")
             if state["job"]:
                 win.after_cancel(state["job"])
-            def commit():
-                count = abs(state["wheel"])
-                x, y = state["pos"]
-                dist = small.height() // 3
-                if state["wheel"] > 0:   # 휠 위로 = 아래에서 위로 스와이프
-                    finish((x, min(y + dist // 2, small.height() - 1)),
-                           (x, max(y - dist // 2, 0)), count)
-                else:                    # 휠 아래로 = 위에서 아래로 스와이프
-                    finish((x, max(y - dist // 2, 0)),
-                           (x, min(y + dist // 2, small.height() - 1)), count)
-            state["job"] = win.after(700, commit)
+            count = abs(state["wheel"])
+            state["job"] = win.after(600, lambda: finish(a, b, count))
 
         canvas.bind("<ButtonPress-1>", press)
         canvas.bind("<B1-Motion>", drag)
         canvas.bind("<ButtonRelease-1>", release)
-        canvas.bind("<MouseWheel>", wheel)
-        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind_all("<MouseWheel>", wheel)
+        win.bind_all("<Button-4>", wheel)
+        win.bind_all("<Button-5>", wheel)
+        win.bind("<Escape>", lambda e: (cleanup(), win.destroy()))
+        win.protocol("WM_DELETE_WINDOW", lambda: (cleanup(), win.destroy()))
         canvas.focus_set()
 
     def current_app(self):
@@ -925,7 +1138,7 @@ class App:
 
     def launch_worker(self, target, args):
         adb("get-state")  # 연결 확인
-        self._speed = self.speed_factor()
+        self._speed = self._parse_speed()
         self.save()
         self.stop.clear()
         self.memo.config(state="disabled")
@@ -948,9 +1161,9 @@ class App:
         else:  # swipe: at = [x1, y1, x2, y2, 시간ms?, 횟수?]
             ms = int(at[4]) if len(at) > 4 else 500
             repeat = int(at[5]) if len(at) > 5 else 1
-            # 배속을 올려도 스와이프 자체는 250ms 아래로 줄이지 않는다.
-            # 너무 빠르면 플링(관성)이 커져 멈추는 위치가 매번 달라진다.
-            effective_ms = max(250, int(ms / self.speed_factor()))
+            # 스와이프 시간 자체도 배속으로 나눈다. 50ms 아래는 튕김(플링)이
+            # 너무 커져 멈추는 위치가 달라지므로 거기서만 멈춘다.
+            effective_ms = max(50, int(ms / self.speed_factor()))
             for r in range(repeat):
                 self.pause(0)
                 adb("shell", "input", "swipe", *map(str, at[:4]), str(effective_ms))
@@ -967,7 +1180,7 @@ class App:
                 return
             if time.monotonic() >= end:
                 raise ScreenTimeout
-            self.pause(max(0.1, 0.2 / self.speed_factor()), scaled=False)
+            self.pause(max(0.05, 0.2 / self.speed_factor()), scaled=False)
 
     def run_repeat(self, chosen, user, pw, gap, wait, load, typing, size, once=False):
         """선택한 단계만 정지를 누를 때까지 반복한다. 다음 줄로 넘기지 않는다."""
@@ -1006,21 +1219,20 @@ class App:
 
     def tap(self, p, wait):
         self.pause(0)
-        hold = max(50, int(100 / self.speed_factor()))
+        hold = max(10, int(100 / self.speed_factor()))
         adb("shell", "input", "swipe", *map(str, p), *map(str, p), str(hold))
         self.pause(wait)
 
     def launch(self, pkg, wait):
         if pkg:
             adb("shell", "monkey", "-p", quote(pkg), "-c", "android.intent.category.LAUNCHER", "1")
-            # 앱 로딩 시간은 배속으로 다 줄이지 않는다
-            self.pause(wait / self.speed_factor() + 1.0, scaled=False)
+            self.pause((wait + 1.0) / self.speed_factor(), scaled=False)
 
     def type_into(self, p, text, wait, typing, size):
         self.tap(p, wait)
         adb("shell", "input", "keyevent", "123")  # 커서를 끝으로
         adb("shell", "input", "keyevent", *["67"] * 60)  # 남아 있는 글자 지우기
-        self.pause(max(0.15, 0.5 / self.speed_factor()), scaled=False)  # 지우기가 끝난 뒤에 입력
+        self.pause(max(0.05, 0.5 / self.speed_factor()), scaled=False)  # 지우기가 끝난 뒤에 입력
         for k in range(0, len(text), size):  # 여러 글자를 한 번에 보내면 빠질 수 있다
             for part in chunks(text[k:k + size]):
                 adb("shell", "input", "text", quote(part))
@@ -1096,6 +1308,7 @@ class App:
         self.ui(lambda: self.finish(result))
 
     def finish(self, message):
+        self._speed = None  # 다음 실행은 그때 고른 배속으로
         self.memo.config(state="normal")
         self.start_btn.config(state="normal")
         self.test_btn.config(state="normal")
