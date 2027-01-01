@@ -82,6 +82,33 @@ def adb(*args):
     return r.stdout
 
 
+def precise_swipe(x1, y1, x2, y2):
+    """관성(플링) 없이 딱 그 거리만 스크롤한다.
+
+    input swipe는 일정 속도로 움직이다가 그대로 놓아서, 놓는 순간의
+    속도로 화면이 더 굴러간다(매번 멈추는 위치가 달라지는 원인).
+    여기서는 끝으로 갈수록 천천히 움직이는 감속 곡선으로 점을 찍어
+    놓는 순간 속도를 거의 0으로 만든다. 스크롤 거리 = 드래그 거리.
+    """
+    steps = 16
+    cmds = [f"input motionevent DOWN {x1} {y1}"]
+    for i in range(1, steps + 1):
+        t = i / steps
+        eased = 1 - (1 - t) ** 3  # ease-out: 끝에서 감속
+        x = round(x1 + (x2 - x1) * eased)
+        y = round(y1 + (y2 - y1) * eased)
+        cmds.append(f"input motionevent MOVE {x} {y}")
+    cmds.append(f"input motionevent MOVE {x2} {y2}")
+    cmds.append(f"input motionevent UP {x2} {y2}")
+    try:
+        adb("shell", "; ".join(cmds))
+    except RuntimeError:
+        # motionevent를 모르는 구형 기기: 느린 스와이프로 관성 최소화
+        dist = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+        adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2),
+            str(int(min(2000, max(800, dist * 1.2)))))
+
+
 class ScreenTimeout(Exception):
     """화면 확인 단계에서 기다리던 화면이 나오지 않았다."""
 
@@ -129,7 +156,7 @@ class App:
     def __init__(self, root):
         self.root, self.stop = root, threading.Event()
         self.worker = None
-        root.title("휴대폰 자동화 v7")
+        root.title("휴대폰 자동화 v8")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"660x{sh - 100}+{max(sw - 670, 0)}+0")
         root.minsize(620, 640)
@@ -150,6 +177,7 @@ class App:
         self.auto_off = tk.BooleanVar(value=cfg.get("auto_off", True))
         self.show_marks = tk.BooleanVar(value=cfg.get("show_marks", True))
         self.show_labels = tk.BooleanVar(value=cfg.get("show_labels", True))
+        self.precise = tk.BooleanVar(value=cfg.get("precise", True))
 
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -228,8 +256,9 @@ class App:
                              highlightthickness=1, highlightbackground=BORDER)
         speed_bar.pack(fill="x", padx=10, pady=(8, 0))
         tk.Label(speed_bar, text="배속", bg=CARD, font=(FONT, 11, "bold")).pack(side="left")
-        tk.Label(speed_bar, text="클릭·스와이프·입력·대기 전부 배속",
-                 bg=CARD, fg=SUB, font=(FONT, 9)).pack(side="right")
+        tk.Checkbutton(speed_bar, text="정밀 스와이프 (관성 없이 딱 그 거리만)",
+                       variable=self.precise, bg=CARD, font=(FONT, 9),
+                       command=self.save).pack(side="right")
         self.speed_buttons = {}
         for value in ("1", "2", "3", "4"):
             btn = self.button(speed_bar, f"x{value}",
@@ -538,7 +567,7 @@ class App:
     def save(self):
         data = {k: v.get() for k, v in self.vars.items()}
         data.update(steps=self.steps, live=self.live.get(), relaunch=self.relaunch.get(),
-                    show_marks=self.show_marks.get(), show_labels=self.show_labels.get(),
+                    show_marks=self.show_marks.get(), show_labels=self.show_labels.get(), precise=self.precise.get(),
                     memo=self.memo.get("1.0", "end-1c"),
                     off=[n for n in range(1, self.line_count() + 1) if not self.checked(n)],
                     auto_off=self.auto_off.get(),
@@ -655,9 +684,12 @@ class App:
             kind, *at = step
             speed = self._parse_speed()
             if kind == "swipe":
-                ms = at[4] if len(at) > 4 else 500
-                adb("shell", "input", "swipe", *map(str, at[:4]),
-                    str(max(50, int(ms / speed))))
+                if self.precise.get():
+                    precise_swipe(*at[:4])
+                else:
+                    ms = at[4] if len(at) > 4 else 500
+                    adb("shell", "input", "swipe", *map(str, at[:4]),
+                        str(max(50, int(ms / speed))))
             else:
                 adb("shell", "input", "swipe", *map(str, at), *map(str, at),
                     str(max(10, int(100 / speed))))
@@ -1166,7 +1198,11 @@ class App:
             effective_ms = max(50, int(ms / self.speed_factor()))
             for r in range(repeat):
                 self.pause(0)
-                adb("shell", "input", "swipe", *map(str, at[:4]), str(effective_ms))
+                if self.precise.get():
+                    # 정밀 모드: 배속과 무관하게 항상 같은 거리만 움직인다
+                    precise_swipe(*at[:4])
+                else:
+                    adb("shell", "input", "swipe", *map(str, at[:4]), str(effective_ms))
                 if r + 1 < repeat:
                     self.pause(gap)
             self.pause(gap)
